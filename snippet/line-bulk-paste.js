@@ -67,7 +67,17 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   // 每位之間的等待（單位：秒，支援小數如 4.5）
-  const waitBetween = () => sleep(Math.max(0, Number(state.intervalSec) || 0) * 1000);
+  const waitBetween = () => {
+    const ms = Math.max(0, Number(state.intervalSec) || 0) * 1000;
+    const gate = limitGate;
+    if (!gate) return sleep(ms);
+    return new Promise(resolve => {
+      const finish = () => { clearTimeout(timer); gate.wake = null; resolve(); };
+      const timer = setTimeout(finish, ms);
+      gate.wake = finish;
+      if (gate.blocked || state.stop) finish();
+    });
+  };
   const normalize = (s) => (s || '').replace(/[\s\u200b\u200c\u200d\ufeff\u2060]/g, '');
   const textOf = (el) => (el ? (el.textContent || '').trim() : '');
   const isVisible = (el) => {
@@ -1168,6 +1178,126 @@
     };
   }
 
+  // 只检查 LINE 页面，助手在独立的 Shadow DOM 中。提示消失不等于解除。
+  function isChatLimit(text) {
+    const t = String(text || '').replace(/[\s\u200b，,。！!：:]/g, '')
+      .replace(/達/g,'达').replace(/時/g,'时').replace(/間/g,'间').replace(/內/g,'内')
+      .replace(/發/g,'发').replace(/傳/g,'传').replace(/訊/g,'讯').replace(/數/g,'数')
+      .replace(/請/g,'请').replace(/後/g,'后').replace(/試/g,'试').replace(/暫/g,'暂');
+    return /已达短时间内可(?:发|传)送的(?:讯息|消息|信息)数量上限/.test(t) ||
+      /短时间内.{0,12}(?:发|传)送.{0,8}(?:过多|過多|上限).{0,20}(?:限制聊天|聊天.{0,6}限制|稍后再试|稍后再尝试)/.test(t);
+  }
+
+  function hasLimitNotice(node) {
+    const el = node.nodeType === 3 ? node.parentElement : node;
+    if (!el || !el.isConnected || !el.textContent?.includes('短')) return false;
+    const walker = el.ownerDocument.createTreeWalker(el, 4);
+    for (let item = walker.nextNode(); item; item = walker.nextNode()) {
+      if (!item.data.includes('短')) continue;
+      let box = item.parentElement;
+      if (box.closest('script,style,textarea,input,textarea-ex,[contenteditable],#lbp-host,[role="log"],.chat-message,.message-bubble')) continue;
+      for (let depth = 0; box && depth < 5; depth++,box = box.parentElement) {
+        if (box.textContent.length > 400) break;
+        if (!isChatLimit(box.textContent) || !isVisible(box)) continue;
+        if (box.checkVisibility && !box.checkVisibility({visibilityProperty:true,opacityProperty:true})) continue;
+        if (isChatLimit(box.innerText || box.textContent)) return true;
+      }
+    }
+    return false;
+  }
+
+  let limitGate = null;
+  function latchLimit() {
+    const gate = limitGate;
+    if (!gate || gate.blocked || state.stop) return;
+    gate.blocked = true;
+    gate.wake?.();
+    state.paused = true;
+    const root = logEl.getRootNode();
+    root.getElementById('records').open = true;
+    root.getElementById('retrylimit').checked = false;
+    log('检测到消息限制，已暂停。请核对第 ' + gate.entry.idx + ' 位的聊天记录，解除后点击「核对填入」。', true);
+    render();
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function checkLimit() {
+    if (!limitGate) return;
+    if (limitGate.blocked) throw new Error('已暂停或停止');
+  }
+  async function actionSleep(ms) {
+    await sleep(ms);
+    checkLimit();
+  }
+
+  // 发送动作已发生时不根据输入框清空推断成功，默认不重发。
+  async function guardedContact(entry, action, image = false, delay = true) {
+    if (typeof document === 'undefined') return action();
+    const gate = { entry, image, blocked:false, attempted:false, resolve:null };
+    limitGate = gate;
+    const docs = collectDocs();
+    // 补查仅靠 CSS 动画显现的通知，不触发网络请求或试发。
+    const poll = setInterval(() => {
+      if (gate.blocked || state.stop) return;
+      for (const doc of docs) {
+        const notices = doc.querySelectorAll('[role="alert"],[role="dialog"],[aria-live],.toast,.alert,.modal');
+        if (Array.from(notices).some(hasLimitNotice)) { latchLimit(); break; }
+      }
+    }, 300);
+    const observer = new MutationObserver(changes => {
+      for (const change of changes) {
+        if (gate.blocked) break;
+        const nodes = change.type === 'childList' ? [...change.addedNodes] : [change.target];
+        // 提示可能拆成多段，后插入的片段本身不含“短”字。
+        if (change.type === 'childList' && change.target.childNodes.length <= 12 &&
+            change.target !== document.body && change.target !== document.documentElement) nodes.push(change.target);
+        for (const node of nodes) {
+          if (hasLimitNotice(node)) { latchLimit(); break; }
+        }
+      }
+    });
+    try {
+      for (const doc of docs) {
+        observer.observe(doc.documentElement, {subtree:true,childList:true,characterData:true,
+          attributes:true,attributeFilter:['class','style','hidden','aria-hidden']});
+        if (doc.body && hasLimitNotice(doc.body)) latchLimit();
+      }
+      while (!state.stop) {
+        let result;
+        if (!gate.blocked) {
+          try {
+            result = await action();
+            if (!gate.blocked && !state.stop && delay) await waitBetween();
+          } catch (err) {
+            result = { ...entry, status:'失败', reason:err.message, ok:false, steps:[] };
+          }
+        }
+        if (!gate.blocked) return result;
+        const decision = state.stop ? 'stop' : await new Promise(resolve => {
+          gate.resolve = resolve;
+          render();
+        });
+        gate.resolve = null;
+        if (gate.attempted && decision !== 'retry') {
+          return { ...entry, status:'待核对', ok:false, steps:[], at:new Date().toLocaleString(),
+            reason:'检测到消息限制，发送结果不确定，未自动重发' };
+        }
+        if (decision === 'stop') break;
+        gate.attempted = false;
+        gate.blocked = false;
+        state.paused = false;
+        render();
+      }
+      return { ...entry, status:'未发送', ok:false, steps:[], reason:'已停止' };
+    } finally {
+      clearInterval(poll);
+      observer.disconnect();
+      limitGate = null;
+      if (gate.blocked) state.paused = false;
+    }
+  }
+
+
   function collectDocs() {
     const docs = [document];
     const walk = (d) => {
@@ -1307,7 +1437,7 @@
 
   async function insertText(el, text) {
     el.focus();
-    await sleep(60);
+    await actionSleep(60);
 
     const isField = el.tagName === 'TEXTAREA' || el.tagName === 'INPUT';
 
@@ -1315,15 +1445,15 @@
       // 原生表單欄位：先用原生 setter + input 事件
       setNativeValue(el, text);
       dispatchInput(el, text);
-      await sleep(150);
+      await actionSleep(150);
       if (normalize(composerText(el)).length > 0) return;
       // 備援：全選后以 insertText 取代
       try { el.select(); document.execCommand('insertText', false, text); } catch (e) {}
-      await sleep(150);
+      await actionSleep(150);
       if (normalize(composerText(el)).length > 0) return;
       // 最后備援：paste 事件
       dispatchPaste(el, text);
-      await sleep(180);
+      await actionSleep(180);
       return;
     }
 
@@ -1336,14 +1466,14 @@
       sel.addRange(range);
       document.execCommand('delete', false, null);
     } catch (e) {}
-    await sleep(40);
+    await actionSleep(40);
     try {
       document.execCommand('insertText', false, text);
     } catch (e) {}
-    await sleep(140);
+    await actionSleep(140);
     if (!normalize(composerText(el)).includes(normalize(text).slice(0, 40))) {
       dispatchPaste(el, text);
-      await sleep(180);
+      await actionSleep(180);
     }
   }
 
@@ -1366,13 +1496,13 @@
         if (!c) break;
         c.scrollTop = Math.min(c.scrollHeight, c.scrollTop + Math.max(400, c.clientHeight * 0.9));
         c.dispatchEvent(new Event('scroll', { bubbles: true }));
-        await sleep(500);
+        await actionSleep(500);
       }
     }
     if (!target) throw new Error('在清单中找不到「' + entry.name + '」（可能未载入或名称变动）');
 
     target.button.scrollIntoView({ block: 'center' });
-    await sleep(120);
+    await actionSleep(120);
 
     // scrollIntoView 可能讓該列重新掛載，重新取一次按鈕
     let btn = target.button;
@@ -1382,6 +1512,7 @@
     }
     btn.click();
     await waitBetween();
+    checkLimit();
 
 
     // 等「目前開啟的列」變成目標；確認后才允許粘貼，避免貼錯人
@@ -1393,7 +1524,7 @@
         seen = cur;
         if (cur === entry.name) return;
       }
-      await sleep(150);
+      await actionSleep(150);
     }
     throw new Error('无法确认已开启「' + entry.name + '」' + (seen ? '（目前为「' + seen + '」）' : '（未侦测到开启中的聊天）'));
   }
@@ -1414,7 +1545,7 @@
     while (Date.now() - t0 < (timeoutMs || 6000)) {
       const h = findComposer();
       if (h) return h;
-      await sleep(200);
+      await actionSleep(200);
     }
     return null;
   }
@@ -1586,6 +1717,8 @@
   // 送出圖片：設定檔案 → 處理確認彈窗 → 等預覽出現
   async function sendImage(image) {
     const steps = [];
+    checkLimit();
+    if (limitGate) limitGate.attempted = true;
     const a = applyImageToInput(image);
     if (!a.ok) return { ok: false, steps, reason: a.reason };
     steps.push('已设置文件');
@@ -1594,7 +1727,7 @@
     let confirmed = false;
     const t0 = Date.now();
     while (Date.now() - t0 < 6000) {
-      await sleep(300);
+      await actionSleep(300);
       const btn = findConfirmSendButton();
       if (btn) {
         steps.push('出现确认弹窗');
@@ -1610,7 +1743,7 @@
     let sent = false;
     const t1 = Date.now();
     while (Date.now() - t1 < 25000) {
-      await sleep(500);
+      await actionSleep(500);
       const stillConfirm = findConfirmSendButton();
       if (stillConfirm) {
         try { stillConfirm.click(); } catch (e) {}
@@ -1649,36 +1782,41 @@
       while (state.paused && !state.stop) await sleep(300);
       if (state.stop) break;
       log('[' + entry.idx + '] 发图给 ' + entry.name);
-      let rec;
-      try {
-        await openChat(entry);
-        const holder = await waitComposer(7000);
-        if (!holder) throw new Error('找不到输入框（聊天室未载入？）');
-        if (accountScope() !== account || currentOpenName() !== entry.name) throw new Error('聊天室已变动');
-        const r = await attachImageToComposer(state.image);
-        rec = {
-          idx: entry.idx, name: entry.name,
+      const rec = await guardedContact(entry, async () => {
+        let rec;
+        try {
+          await openChat(entry);
+          const holder = await waitComposer(7000);
+          if (!holder) throw new Error('找不到输入框（聊天室未载入？）');
+          if (accountScope() !== account || currentOpenName() !== entry.name) throw new Error('聊天室已变动');
+          const r = await attachImageToComposer(state.image);
+          rec = {
+            idx: entry.idx, name: entry.name,
           status: r.ok ? '成功' : '失败',
-          reason: r.ok ? ((r.sent === false ? '已附加未送出（' : '已发图（') + r.steps.join(' → ') + '）') : r.reason
-        };
-      } catch (err) {
-        rec = { idx: entry.idx, name: entry.name, status: '失败', reason: (err && err.message) || String(err) };
-      }
+            reason: r.ok ? ((r.sent === false ? '已附加未送出（' : '已发图（') + r.steps.join(' → ') + '）') : r.reason
+          };
+        } catch (err) {
+          rec = { idx: entry.idx, name: entry.name, status: '失败', reason: (err && err.message) || String(err) };
+        }
+        return rec;
+      }, true);
       record(rec);
       if (rec.status === '失败') log('   ✗ ' + rec.reason);
-      await waitBetween();
 
     }
 
     state.running = false;
     const ok = state.results.filter((r) => r.status === '成功').length;
-    log('发图结束：成功 ' + ok + ' / 失败 ' + (state.results.length - ok));
-    beacon('imgdone', { total: entries.length, ok: ok, fail: state.results.length - ok });
+    const failed = state.results.filter(r=>r.status === '失败').length;
+    log('发图结束：成功 ' + ok + ' / 失败 ' + failed + ' / 待核对 ' + state.results.filter(r=>r.status === '待核对').length);
+    beacon('imgdone', { total: entries.length, ok: ok, fail: failed });
     render();
   }
 
   // 送出訊息：實測發現「點傳送鈕」不被接受、Enter 鍵事件才有效，所以 Enter 為主、點鈕為備援
   async function sendMessage(composer) {
+    checkLimit();
+    if (limitGate) limitGate.attempted = true;
     const opts = {
       key: 'Enter', code: 'Enter', keyCode: 13, which: 13,
       bubbles: true, cancelable: true, composed: true
@@ -1688,17 +1826,18 @@
     try { composer.dispatchEvent(new KeyboardEvent('keyup', opts)); } catch (e) {}
     const t0 = Date.now();
     while (Date.now() - t0 < 3000) {
-      await sleep(200);
+      await actionSleep(200);
       if (await composerEmpty(composer)) return { ok: true, how: 'enter' };
     }
 
     // 備援：點「傳送」按鈕
+    checkLimit();
     const btn = findSendButton();
     if (btn) {
       try { btn.click(); } catch (e) {}
       const t1 = Date.now();
       while (Date.now() - t1 < 2500) {
-        await sleep(200);
+        await actionSleep(200);
         if (await composerEmpty(composer)) return { ok: true, how: 'clickButton' };
       }
     }
@@ -1713,8 +1852,9 @@
       if (!holder) throw new Error('找不到输入框（等 7 秒仍未出现）');
       const composer = editorTarget(holder);
       if (accountScope() !== account || currentOpenName() !== entry.name) throw new Error('聊天室已变动');
+      checkLimit();
       await insertText(composer, state.text);
-      await sleep(260);
+      await actionSleep(260);
       const got = normalize(composerText(composer));
       const want = normalize(state.text);
       if (!got.includes(want.slice(0, 30))) {
@@ -1760,16 +1900,15 @@
       while (state.paused && !state.stop) await sleep(300);
       if (state.stop) break;
       log('处理 #' + entry.idx + ' ' + entry.name);
-      const rec = await processOne(entry);
+      const rec = await guardedContact(entry, () => processOne(entry));
       record(rec);
       if (rec.status === '失败') log('   ✗ ' + rec.reason);
-      await waitBetween();
 
     }
     state.running = false;
     const ok = state.results.filter((r) => r.status === '成功').length;
     const ng = state.results.filter((r) => r.status === '失败').length;
-    log('结束：成功 ' + ok + ' / 失败 ' + ng);
+    log('结束：成功 ' + ok + ' / 失败 ' + ng + ' / 待核对 ' + state.results.filter(r=>r.status === '待核对').length);
     render();
     beacon('done');
 
@@ -1793,8 +1932,9 @@
 
       const msg = renderGiftMessage(lockedTemplate, entry.code);
       if (accountScope() !== account || currentOpenName() !== entry.name) throw new Error('聊天室已变动');
+      checkLimit();
       await insertText(composer, msg);
-      await sleep(260);
+      await actionSleep(260);
 
       const got = normalize(composerText(composer));
       // 驗證：輸入框內容必須含「這一位的」禮包碼
@@ -1850,12 +1990,11 @@
         state.giftLedger[index] = { ...p, status: '待核对', reason: '发送中断，请手动核对' };
         if (!saveGiftState()) break;
       }
-      const rec = await sendGiftTo(p);
+      const rec = await guardedContact(p, () => sendGiftTo(p));
       state.giftLedger[index] = rec;
       if (!saveGiftState()) state.stop = true;
       record(rec);
       if (rec.status === '失败') log('   ✗ ' + rec.reason);
-      await waitBetween();
 
     }
 
@@ -1873,11 +2012,12 @@
 
   let logEl, statsEl, tableEl;
 
-  function log(msg) {
+  function log(msg, red = false) {
     const line = document.createElement('div');
+    if (red) line.style.cssText = 'color:#c1121f;font-weight:700';
     line.textContent = new Date().toLocaleTimeString() + '  ' + msg;
     if (logEl) {
-      if (/✗|失败|请先|没有|已完成|结束|中止|请核对|同名/.test(msg) && !msg.includes('只有 '))
+      if (!red && /✗|失败|请先|没有|已完成|结束|中止|请核对|同名/.test(msg) && !msg.includes('只有 '))
         logEl.getRootNode().getElementById('hint').textContent = msg.slice(0,100);
       logEl.appendChild(line);
       logEl.scrollTop = logEl.scrollHeight;
@@ -1891,7 +2031,7 @@
     const f = state.results.filter((r) => r.status === '失败').length;
     statsEl.textContent =
       '联系人 ' + state.rows.length + ' 位 ｜ 已处理 ' + state.results.length +
-      ' ｜ 成功 ' + s + ' ｜ 失败 ' + f + (state.running ? ' ｜ 执行中' : '');
+      ' ｜ 成功 ' + s + ' ｜ 失败 ' + f + (limitGate?.blocked ? ' ｜ 消息限制，已暂停' : state.running ? ' ｜ 执行中' : '');
     const panelRoot = statsEl.getRootNode();
     if (!state.running) panelRoot.getElementById('pause').textContent = '暂停';
     for (const el of panelRoot.querySelectorAll('input,textarea,button,select')) {
@@ -1906,6 +2046,7 @@
         td.style.cssText = 'padding:2px 6px;border-bottom:1px solid #eee;font-size:11px;';
         tr.appendChild(td);
       }
+      if (r.status === '待核对') tr.style.color = '#c1121f';
       tableEl.appendChild(tr);
     }
     onRender();
@@ -2008,13 +2149,17 @@
           <details id="options"><summary>设置与诊断</summary><div class="row"><label>扫描轮数<input id="passes" type="number" min="1" max="60" value="2"></label><button id="scan">仅扫当前</button><button id="dbg">检查输入框</button><button id="imgprobe">发图探测</button></div></details>
         </div>
         <div class="note text">
+          <div id="limitnotice" role="alert" hidden style="color:#bf1422;font-weight:700">
+            <div id="limitmessage"></div>
+            <label id="retrybox" hidden><input type="checkbox" id="retrylimit">已确认这位未收到，重试这一位</label>
+          </div>
           <div id="hint" role="status"></div>
           <div class="row gap"><span id="summary"></span><label id="mode"><input type="checkbox" id="autosend">自动发送</label></div>
           <progress id="progress" hidden></progress>
           <div class="row"><button id="trial">实发测试 3 人</button><button id="start" class="p">核对文字</button>
             <button id="imgsend" class="p">核对图片</button><button id="gifttest">实发测试 3 人</button>
             <button id="giftrun" class="p">核对配对</button><button id="giftresume" class="p">继续发送</button>
-            <button id="tagrun" class="p">核对标签</button><button id="pause">暂停</button><button id="stop" class="d">停止</button>
+            <button id="tagrun" class="p">核对标签</button><button id="limitresume" class="p" hidden>核对填入</button><button id="pause">暂停</button><button id="stop" class="d">停止</button>
           </div>
         </div>
       </div>`;
@@ -2257,13 +2402,32 @@
           ' · ' + queue.length + ' 人\n' + queue.slice(0,3).map(r=>r.name).join('、') + (queue.length>3?'…':'') + '\n' + state.text)) return;
       runBatch(queue);
     });
+    if ($('limitresume')) $('limitresume').addEventListener('click', () => {
+      const gate = limitGate;
+      if (!gate?.blocked || !gate.resolve || state.stop) return;
+      if (collectDocs().some(d=>d.body && hasLimitNotice(d.body))) {
+        log('检测到消息限制，LINE 仍显示提示，已保持暂停。', true);
+        $('limitmessage').textContent = 'LINE 仍显示限制提示，请稍后再核对。';
+        return;
+      }
+      const retry = gate.attempted && $('retrylimit').checked;
+      const action = gate.image || state.autoSend ? '实际发送，无法撤回' : '仅填入，不发送';
+      const handling = !gate.attempted ? '从这位继续' : retry ? '重试这位，可能重复发送' : '这位标为待核对，不重发，继续剩余名单';
+      if (!confirm('请确认 LINE 已解除限制。\n' + gate.entry.name + '：' + handling + '。\n' + action + '。继续？')) return;
+      if (accountScope() !== account || collectDocs().some(d=>d.body && hasLimitNotice(d.body))) return;
+      log('已手动核对，' + handling);
+      gate.resolve(retry ? 'retry' : 'continue');
+    });
     if ($('pause')) $('pause').addEventListener('click', () => {
+      if (limitGate?.blocked) return;
       state.paused = !state.paused;
       $('pause').textContent = state.paused ? '继续' : '暂停';
       log(state.paused ? '已暂停' : '继续');
     });
     if ($('stop')) $('stop').addEventListener('click', () => {
       state.stop = true;
+      limitGate?.wake?.();
+      limitGate?.resolve?.('stop');
       state.paused = false;
       log('已要求停止');
     });
@@ -2471,7 +2635,10 @@
           return log('  → 找不到上传管道，发图可能不可行');
         }
         if (currentOpenName() !== recipient || accountScope() !== account || state.stop) return log('中止试发');
-        const r = await sendImage(img);
+        const r = await guardedContact(selected[0], async () => {
+          if (currentOpenName() !== recipient || accountScope() !== account) throw new Error('聊天室已变动');
+          return sendImage(img);
+        }, true, false);
         if (r.ok) {
           log('  ✅ 图片已送出（' + r.steps.join(' → ') + '）');
           log('  → 请去聊天室确认图片有出现');
@@ -2707,7 +2874,21 @@
       toggle('giftrun',!busy && gift && !resume);
       toggle('giftresume',!busy && gift && resume);
       toggle('tagrun',!busy && tag);
-      toggle('pause',state.running && !state.stop);
+      const blocked = !!limitGate?.blocked && !state.stop;
+      toggle('limitnotice', blocked);
+      toggle('hint', !blocked);
+      toggle('limitresume', blocked);
+      toggle('pause',state.running && !state.stop && !blocked);
+      if (blocked) {
+        const gate = limitGate;
+        const live = gate.image || state.autoSend;
+        $('limitmessage').textContent = '检测到消息限制，已暂停。' + gate.entry.name +
+          (gate.attempted ? ' 的发送结果待核对，默认不重发。' : ' 尚未发送。') +
+          '解除后点击“核对填入”' + (live ? '，继续实发。' : '，继续仅填入。');
+        toggle('retrybox',gate.attempted);
+        $('retrylimit').disabled = !gate.resolve;
+        $('limitresume').disabled = !gate.resolve;
+      }
       toggle('stop',state.running && !state.stop);
       toggle('progress',state.running);
       $('progress').max = batchTotal || 1;
@@ -2746,7 +2927,7 @@
       if (!confirm(account + ' · 确认实发测试 ' + trial.length + ' 人，无法撤回。\n' +
           trial.map(r=>r.name).join('、') + '\n' + state.text)) return;
       await runBatch(trial);
-      for (const rec of state.results) if (rec.status === '成功') tested.add(rec.name);
+      for (const rec of state.results) if (['成功','待核对'].includes(rec.status)) tested.add(rec.name);
       refresh();
     });
     if ($('downloadcsv')) $('downloadcsv').addEventListener('click',()=>{
