@@ -374,7 +374,7 @@
   // 匯出「聯絡人名單」：姓名 / 標籤 / 最近聊天日期 / 是否會發送
   function exportContacts(contacts = state.rows) {
     if (!state.rows.length) {
-      log('⚠ 名单是空的：请先按「扫描全部」再导出。');
+      log('⚠ 名单是空的：请先扫描联系人再导出。');
       return 0;
     }
     const rows = contacts.map((r) => [
@@ -1948,18 +1948,19 @@
         <div class="hd"><span>LINE 批量助手　<small>体验版</small></span><span><span id="drag" class="drag" title="调整面板大小">◢</span> <button id="hide" title="收起">−</button><button id="kill" title="关闭">×</button></span></div>
         <div class="bd">
           <section class="yellow">
-            <div class="row gap"><b>联系人与筛选</b><button id="scanall">扫描全部</button></div>
+            <div class="row gap"><b>联系人与筛选</b><button id="scanall">开始扫描</button></div>
             <details open id="filters"><summary id="filterlabel">筛选条件</summary>
               <div class="row gap"><label class="fill">只发给<input id="finc" type="text" placeholder="VIP, 活动"></label>
               <label class="fill">排除<input id="fexc" type="text" placeholder="测试"></label></div>
               <label class="gap"><input id="friendonly" type="checkbox">仅好友且有标签</label>
               <details class="gap"><summary id="rangelabel">指定名单与范围</summary>
-                <div class="row"><label>从<input id="from" type="number" min="1" value="1"></label><label>到<input id="to" type="number" min="0" value="0"></label><small>0 代表末尾</small></div>
+                <small>先按扫描顺序选取联系人，再套用筛选条件。</small>
+                <div class="row"><label>从第<input id="from" type="number" min="1" value="1">位</label><label>到第<input id="to" type="number" min="0" placeholder="最后">位</label><small>留空或填 0 表示最后一位</small></div>
                 <textarea id="fnames" placeholder="每行一个 LINE 名称，留空不限"></textarea>
               </details>
             </details>
             <div class="row"><span id="numbers"></span><button id="fpreview">查看原因</button></div>
-            <small id="reasons" hidden></small>
+            <small id="reasons" style="white-space:pre-line;overflow-wrap:anywhere" hidden></small>
           </section>
           <nav aria-label="任务">
             <button id="texttab" class="text">文字</button><button id="imagetab" class="image">图片</button>
@@ -1991,7 +1992,8 @@
           </section>
           <div class="row meta">
             <label id="delay">间隔<input id="interval" type="number" min="0" step="0.5" value="4">秒</label>
-            <select id="exports" aria-label="导出 CSV"><option value="">导出 CSV</option><option value="all">全部已扫描联系人</option><option value="filtered">筛选结果</option><option value="results">执行结果</option><option value="codes">礼包码账本</option></select>
+            <div class="row"><select id="exports" aria-label="导出内容"><option value="">选择导出内容</option><option value="all">全部已扫描联系人</option><option value="filtered">筛选结果</option><option value="results">执行结果</option><option value="codes">礼包码账本</option></select>
+            <button id="downloadcsv" class="text p">导出 CSV</button></div>
             <button id="expcontacts" hidden>导出联系人</button><button id="export" hidden>导出结果</button><button id="giftreport" hidden>导出账本</button>
           </div>
           <details id="records"><summary>执行记录</summary><div id="stats" class="stats"></div><div class="tbl"><table><thead><tr><th>#</th><th>联系人</th><th>状态</th><th>原因</th></tr></thead><tbody id="body"></tbody></table></div><div id="log" class="log"></div></details>
@@ -2001,7 +2003,7 @@
           <div id="hint" role="status"></div>
           <div class="row gap"><span id="summary"></span><label id="mode"><input type="checkbox" id="autosend">自动发送</label></div>
           <progress id="progress" hidden></progress>
-          <div class="row"><button id="trial">实发测试 1 人</button><button id="start" class="p">核对文字</button>
+          <div class="row"><button id="trial">实发测试 3 人</button><button id="start" class="p">核对文字</button>
             <button id="imgsend" class="p">核对图片</button><button id="gifttest">实发测试 3 人</button>
             <button id="giftrun" class="p">核对配对</button><button id="giftresume" class="p">继续发送</button>
             <button id="tagrun" class="p">核对标签</button><button id="pause">暂停</button><button id="stop" class="d">停止</button>
@@ -2056,9 +2058,9 @@
       state.filterExclude = e.target.value;
       saveSetting('lbp_filter_exc', state.filterExclude);
     });
+    let showReasons = false;
     if ($('fpreview')) $('fpreview').addEventListener('click', () => {
-      $('reasons').hidden = !$('reasons').hidden;
-      $('fpreview').textContent = $('reasons').hidden ? '查看原因' : '收起原因';
+      showReasons = !showReasons;
       refresh();
     });
 
@@ -2160,10 +2162,10 @@
       log('后 3 位：' + state.rows.slice(-3).map((r) => r.name).join(' / '));
       log('⚠ 清单是边滚动边载入的：请把左侧清单卷到最底部，再按一次「扫描联系人」，' +
           '确认最后一位就是你看到的最后一位，否则会漏掉后面的联系人。');
-      $('to').value = String(state.rows.length);
       render();
       beacon('scan', { names: state.rows.map((r) => r.name) });
     });
+    let scanned = false;
     if ($('scanall')) $('scanall').addEventListener('click', async () => {
       if (state.running) return log('批次进行中，请先停止');
       const passes = Math.max(1, parseInt($('passes').value, 10) || 2);
@@ -2173,15 +2175,23 @@
       state.scanning = true;
       render();
       let r;
-      try { r = await scanUntilStable({ maxPasses: passes }); }
+      try {
+        if (demo) {
+          await sleep(250);
+          const collected = Array.from({length:126}, (_,i) => ({
+            idx:i+1, name:'示例'+(i+1), tags:i<18?'VIP':'', type:'好友'
+          }));
+          r = {collected, passes:1, names:collected.length, trace:[]};
+        } else r = await scanUntilStable({ maxPasses: passes });
+      }
       catch (err) { return log('扫描失败：' + err.message); }
       finally { state.scanning = false; render(); }
+      scanned = true;
       state.rows = r.collected;
       state.results = [];
       log('共 ' + r.passes + ' 轮：可见 ' + before + ' → 收集到 ' + r.names + ' 位');
       log('前 3 位：' + state.rows.slice(0, 3).map((x) => x.name).join(' / '));
       log('后 3 位：' + state.rows.slice(-3).map((x) => x.name).join(' / '));
-      $('to').value = String(state.rows.length);
       render();
       beacon('scrollloaded', {
         before: before,
@@ -2207,7 +2217,7 @@
         log('沿用现有清单：' + state.rows.length + ' 位');
         if (state.rows.length <= 25) {
           log('⚠ 这份清单只有 ' + state.rows.length + ' 位；若其实更长，' +
-              '请先按「扫描全部」再开始，否则会漏掉后面的联系人。');
+              '请先扫描联系人再开始，否则会漏掉后面的联系人。');
         }
       }
       if (!state.rows.length) return log('没有扫到联系人，请确认在联系人页面');
@@ -2274,7 +2284,7 @@
     if ($('expcontacts')) $('expcontacts').addEventListener('click', () => {
       try {
         if (!state.rows.length) {
-          log('名单是空的，先抓目前画面上的列…（建议先按「扫描全部」）');
+          log('名单是空的，先抓目前画面上的列…（建议先扫描联系人）');
           state.rows = scanRows();
         }
         log('准备导出 ' + state.rows.length + ' 位…');
@@ -2473,7 +2483,7 @@
         if (state.running) return log('已有工作在进行中，请先停止');
         if (!getImage()) return log('⚠ 请先按「选择图片」选一张图');
         if (!state.rows.length) state.rows = scanRows();
-        if (!state.rows.length) return log('没有名单，请先按「扫描全部」');
+        if (!state.rows.length) return log('没有名单，请先扫描联系人');
         const inRange = rangeRows();
         const kept = applyFilter(inRange);
         const entries = kept.map((r) => ({ idx: r.idx, name: r.name, tags: r.tags }));
@@ -2523,7 +2533,7 @@
         const codes = parseCodes($('giftcodes').value);
         if (!codes.length) return log('⚠ 请先粘贴礼包码（一行一个）');
         if (!state.rows.length) state.rows = scanRows();
-        if (!state.rows.length) return log('⚠ 没有名单，请先按「扫描全部」');
+        if (!state.rows.length) return log('⚠ 没有名单，请先扫描联系人');
         const inRange = rangeRows();
         const kept = applyFilter(inRange);
         const r = buildGiftPairs(codes, kept);
@@ -2629,21 +2639,35 @@
       toggle('manual',manual);
       toggle('mode', !image && !tag && !busy);
       toggle('delay', !tag);
-      $('scanall').textContent = state.scanning ? '扫描中…' : state.rows.length ? '重新扫描' : '扫描全部';
+      $('scanall').textContent = state.scanning ? '扫描中…' : scanned ? '重新扫描' : '开始扫描';
       const exclusions = scope.length - n;
       $('numbers').textContent = '已扫描 ' + state.rows.length + (manual ? ' · 手动名单不套用筛选' :
         '　符合 ' + n + '　排除 ' + exclusions + (scope.length < state.rows.length ? '　范围外 ' + (state.rows.length-scope.length) : ''));
-      $('rangelabel').textContent = '指定名单 ' + parseNameList(state.filterNames).length + ' 人 · 范围 ' +
-        ($('from').value || 1) + ' 至 ' + (Number($('to').value) || '末尾');
+      const first = Math.max(1, parseInt($('from').value,10) || 1);
+      const last = parseInt($('to').value,10);
+      const names = parseNameList(state.filterNames).length;
+      const allRows = first === 1 && (!(last > 0) || (state.rows.length && last >= state.rows.length));
+      $('rangelabel').textContent = (names ? '指定名单 ' + names + ' 人' : '指定名单与范围') + ' · ' +
+        (allRows ? '全部联系人' : '第 ' + first + ' 位至' + (last > 0 ? '第 ' + last + ' 位' : '最后一位'));
+      $('reasons').hidden = manual || !showReasons;
+      $('fpreview').textContent = showReasons ? '收起原因' : '查看原因';
       $('filterlabel').textContent = $('filters').open ? '筛选条件' :
         [state.friendOnly ? '有标签的好友' : '全部类型',state.filterInclude,'排除 ' + (state.filterExclude || '无'),$('rangelabel').textContent].filter(Boolean).join(' · ');
       if (!$('reasons').hidden) {
         const s = filterStats(scope);
         const counts = new Map();
         for (const r of rows) for (const t of String(r.tags || '').split(/\s+/).filter(Boolean)) counts.set(t,(counts.get(t)||0)+1);
-        $('reasons').textContent = '受限 ' + s.byRestricted + ' · 好友或标签不符 ' + s.byFriendOrTag + ' · 名单外 ' + s.byNames +
-          ' · 未命中 ' + s.byInclude + ' · 命中排除 ' + s.byExclude + '。标签分布 ' +
-          [...counts].sort((a,b)=>b[1]-a[1]).slice(0,8).map(([k,v])=>k+'('+v+')').join('、');
+        const reasons = [
+          [s.byRestricted, '属于“只传讯的用户”，LINE 不允许主动联系'],
+          [s.byFriendOrTag, '不是好友或没有标签'],
+          [s.byNames, 'LINE 名称不在你填写的指定名单中'],
+          [s.byInclude, '标签或类型不含“只发给”中的任何关键词'],
+          [s.byExclude, '名称、标签或类型包含“排除”中的关键词']
+        ].filter(([count]) => count).map(([count,why]) => count + ' 人：' + why);
+        const tags = [...counts].sort((a,b)=>b[1]-a[1]).slice(0,8).map(([k,v])=>k+'（'+v+' 人）');
+        if (!reasons.length) reasons.push(scope.length ? '所选范围内无人被排除' : '所选范围内没有联系人');
+        if (tags.length) reasons.push('符合条件的标签：' + tags.join('、'));
+        $('reasons').textContent = reasons.join('\n');
       }
       const plan = tag ? tagSelection() : {pending:[],already:[],missing:[],ambiguous:[]};
       $('tagstats').textContent = '已有 ' + plan.already.length + ' · 未找到 ' + plan.missing.length +
@@ -2668,6 +2692,7 @@
           ' · ' + state.results.length + ' / ' + batchTotal + ' · 失败 ' + state.results.filter(r=>r.status==='失败').length :
         (tag ? '仅修改标签' : sending ? '实际发送，无法撤回' : '仅填入，不发送') + ' · ' + total + ' 人';
       toggle('trial',!busy && task === 'text' && sending && !tested.size);
+      $('trial').textContent = '实发测试 ' + Math.min(3,n || 3) + ' 人';
       toggle('start',!busy && task === 'text');
       toggle('imgsend',!busy && image);
       toggle('gifttest',!busy && gift && sending && test.length > 0);
@@ -2690,6 +2715,8 @@
       const available = [true,state.rows.length,manual ? 0 : n,state.results.length,state.giftLedger.length];
       [...$('exports').options].forEach((o,i)=>o.disabled = !available[i]);
       $('exports').disabled = busy;
+      if ($('exports').selectedOptions[0]?.disabled) $('exports').value = '';
+      $('downloadcsv').disabled = busy || !$('exports').value;
     }
     if ($('texttab')) $('texttab').addEventListener('click', () => selectTask('text'));
     if ($('imagetab')) $('imagetab').addEventListener('click', () => selectTask('image'));
@@ -2706,16 +2733,16 @@
       t.focus();
     });
     if ($('trial')) $('trial').addEventListener('click',async () => {
-      const entry = applyFilter(rangeRows())[0];
-      if (!entry || !state.text.trim() || !state.autoSend || state.running) return;
-      if (!confirm(account + ' · 实际发送给 ' + entry.name + '，无法撤回。\n' + state.text)) return;
-      await runBatch([entry]);
-      if (state.results[0]?.status === '成功') tested.add(entry.name);
+      const trial = applyFilter(rangeRows()).slice(0,3);
+      if (!trial.length || tested.size || !state.text.trim() || !state.autoSend || state.running) return;
+      if (!confirm(account + ' · 确认实发测试 ' + trial.length + ' 人，无法撤回。\n' +
+          trial.map(r=>r.name).join('、') + '\n' + state.text)) return;
+      await runBatch(trial);
+      for (const rec of state.results) if (rec.status === '成功') tested.add(rec.name);
       refresh();
     });
-    const exportMenu = $('exports'); if (exportMenu) exportMenu.addEventListener('change',e=>{
-      const choice = e.target.value;
-      e.target.value = '';
+    if ($('downloadcsv')) $('downloadcsv').addEventListener('click',()=>{
+      const choice = $('exports').value;
       if (choice === 'filtered') exportContacts(applyFilter(rangeRows()));
       else if (choice) $({all:'expcontacts',results:'export',codes:'giftreport'}[choice]).click();
     });
@@ -2734,19 +2761,16 @@
     $('autosend').checked = state.autoSend = false;
     if (demo) {
       root.querySelector('.hd small').textContent = '离线演示 · 模拟数据';
-      state.rows = Array.from({length:126}, (_,i) => ({
-        idx:i+1, name:'示例'+(i+1), tags:i<18?'VIP':'', type:'好友'
-      }));
       $('finc').value = state.filterInclude = 'VIP';
       $('txt').value = state.text = '你好，周末活动已开放报名！\n回复「参加」即可获取活动详情。';
       root.addEventListener('click',e=>{
-        if (['start','trial','imgtest','imgsend','tagrun','giftrun','gifttest','giftresume','scan','scanall','imgprobe'].includes(e.target.id)) {
+        if (['start','trial','imgtest','imgsend','tagrun','giftrun','gifttest','giftresume','scan','imgprobe'].includes(e.target.id)) {
           e.stopImmediatePropagation();
           $('hint').textContent = '离线演示，不会执行真实操作。';
         }
       },true);
     }
-    log(demo ? '离线演示，仅使用模拟数据' : '面板已就绪，请先扫描全部。');
+    log(demo ? '离线演示，仅使用模拟数据' : '面板已就绪，请点击“开始扫描”。');
     render();
   }
 
