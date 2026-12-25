@@ -76,6 +76,7 @@
     paused: false,
     stop: false,
     rows: [],
+    scanning: false,
     results: [],
     text: loadSavedText(),
     autoSend: loadAutoSend(),
@@ -546,7 +547,20 @@
   // 解析 UID 對照表：支援 CSV / TSV / 空白分隔，自動判斷哪一欄是 UID
   // 回傳 { map: {名稱: UID}, rows: [[名稱, UID]...], skipped: n }
   // 禮包碼帳本持久化（崩潰／重新整理後可續跑）
-  const GIFT_KEY = 'lbp_gift_state_v1';
+  const accountScope = () => (location.pathname.match(/^\/[^/]+/) || [location.pathname])[0];
+  const account = accountScope();
+  const GIFT_KEY = 'lbp_gift_state_v2:' + account;
+  let lockedCodes = '';
+  let lockedTemplate = '';
+  let lockedFilter = '';
+  const previous = loadGiftState();
+  if (previous && Array.isArray(previous.ledger)) state.giftLedger = previous.ledger;
+  // 重新整理後必須重新預覽，不能直接對上一次的名單發送。
+  function pendingGifts(pairs, ledger, test) {
+    const subset = test ? pairs.slice(0, 3) : pairs;
+    return subset.filter(p => !ledger.some(r => r.name === p.name && r.code === p.code &&
+      (r.status === '成功' || r.status === '待核對')));
+  }
 
   function saveGiftState() {
     try {
@@ -556,7 +570,8 @@
         pairs: state.giftPairs,
         ledger: state.giftLedger
       }));
-    } catch (e) {}
+      return true;
+    } catch (e) { log('⚠ 帳本無法儲存，請匯出並核對後再繼續'); return false; }
   }
 
   function loadGiftState() {
@@ -577,7 +592,7 @@
 
   // 帳本裡已成功處理過的名稱（續跑時跳過）
   function giftDoneNames(ledger) {
-    const done = {};
+    const done = Object.create(null);
     for (const r of (ledger || [])) {
       if (r && r.status === '成功') done[r.name] = true;
     }
@@ -851,13 +866,20 @@
   // 為單一聯絡人加上標籤（照實測流程：新增標籤 → 輸入 → Enter → 儲存）
   async function addTagToRow(entry, tag) {
     const steps = [];
-    const findRow = () => scanRows().find((r) => r.name === entry.name) || null;
+    const findRow = () => {
+      const hits = scanRows().filter(r => r.name === entry.name);
+      if (hits.length > 1) throw new Error('同名聯絡人，已跳過');
+      return hits[0];
+    };
 
     let target = findRow();
     if (!target) {
       const c2 = findScrollContainer();
-      for (let i = 0; i < 40 && !target && c2; i++) {
-        c2.scrollTop = Math.min(c2.scrollHeight, c2.scrollTop + Math.max(400, c2.clientHeight * 0.9));
+      for (let i = 0; i < 120 && !target && c2; i++) {
+        if (state.stop) return { ok: false, steps, reason: '已停止' };
+        const next = i ? Math.min(c2.scrollHeight - c2.clientHeight, c2.scrollTop + c2.clientHeight * 0.9) : 0;
+        if (i && next <= c2.scrollTop) break;
+        c2.scrollTop = next;
         c2.dispatchEvent(new Event('scroll', { bubbles: true }));
         await sleep(350);
         target = findRow();
@@ -865,7 +887,8 @@
     }
     if (!target) return { ok: false, steps, reason: '清單中找不到這位聯絡人' };
 
-    if (tagRegex(tag).test(target.tags || '')) {
+    const tagNames = missingTags(target, tag);
+    if (!tagNames.length) {
       return { ok: true, steps: ['已有標籤，跳過'], reason: '' };
     }
 
@@ -880,6 +903,9 @@
       if (tagDialog()) { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true })); await sleep(400); }
     }
 
+    target = findRow();
+    if (!target || !target.row.isConnected) throw new Error('聯絡人列已變動');
+    if (accountScope() !== account) throw new Error('帳號已變動');
     const add = findAddTagControl(target.row);
     if (!add) return { ok: false, steps, reason: '找不到「新增標籤」控件' };
     add.click();
@@ -892,8 +918,7 @@
     const input = await waitFor(() => tagDialogInput(tagDialog()), 3000);
     if (!input) return { ok: false, steps, reason: '彈窗內找不到輸入框' };
     // 逐一輸入每個標籤（支援一次加多個）
-    const tagNames = parseTagNames(tag);
-    if (!tagNames.length) return { ok: false, steps, reason: '標籤名稱是空的' };
+
     const kopt = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true };
     for (let ti = 0; ti < tagNames.length; ti++) {
       const one = tagNames[ti];
@@ -927,61 +952,56 @@
     steps.push('彈窗已關閉');
     await sleep(400);
 
-    // 驗證：彈窗已關閉代表 UI 已接受儲存；再盡力回讀確認標籤確實寫入。
-    // 用多種方式回讀（結構化標籤欄 / 整列文字），避免版面微調造成誤判。
-    let rowSeen = false;
-    let rowTextSawTag = false;
     for (let i = 0; i < 8; i++) {
       const after = findRow();
-      if (after) {
-        rowSeen = true;
-        if (tagRegex(tag).test(after.tags || '')) {
-          steps.push('已確認標籤存在');
-          return { ok: true, steps, reason: '' };
-        }
-        // 退一步：整列文字含這個標籤，也算寫入成功
-        try {
-          const rt = textOf(after.row);
-          if (rt && rt.indexOf(tag) >= 0) {
-            rowTextSawTag = true;
-            steps.push('已確認（由列文字比對）');
-            return { ok: true, steps, reason: '' };
-          }
-        } catch (e) {}
+      if (after && !missingTags(after, tag).length) {
+        const saved = state.rows.find(r => r.name === entry.name);
+        if (saved) saved.tags = after.tags;
+        return { ok: true, steps, reason: '' };
       }
       await sleep(300);
     }
+    return { ok: false, steps, reason: '已儲存，未能確認全部標籤，請核對' };
+  }
 
-    if (!rowSeen) {
-      // 列不在目前渲染範圍（虛擬清單卸載），無法回讀；彈窗已關閉視為成功
-      steps.push('列已卸載，無法回讀（彈窗已關閉，視為成功）');
-      return { ok: true, steps, reason: '已儲存但無法回讀確認' };
+  function missingTags(row, tag) {
+    return parseTagNames(tag).filter(t => !tagRegex(t).test(row.tags || ''));
+  }
+
+  function planTags(rows, filtered, manual, tag) {
+    const names = [...new Set(manual.length ? manual : filtered.map(r => r.name))];
+    const plan = { names, pending: [], already: [], missing: [], ambiguous: [] };
+    for (const name of names) {
+      const hits = rows.filter(r => r.name === name);
+      if (!hits.length) plan.missing.push(name);
+      else if (hits.length > 1 || hits[0].ambiguous) plan.ambiguous.push(name);
+      else if (missingTags(hits[0], tag).length) plan.pending.push(name);
+      else plan.already.push(name);
     }
-    if (rowTextSawTag) {
-      steps.push('已確認（列文字）');
-      return { ok: true, steps, reason: '' };
-    }
-    return { ok: false, steps, reason: '儲存後仍未讀到標籤（該列有找到，但標籤欄讀不到）' };
+    return plan;
   }
 
   async function runTagBatch(names, tag) {
     if (state.running) return;
     state.running = true;
+    state.paused = false;
     state.stop = false;
     state.results = [];
     render();
 
-    const available = scanRows().map((r) => r.name);
-    const missing = names.filter((n) => available.indexOf(n) < 0);
+    const missing = [];
     log('開始加標籤：' + names.length + ' 位，標籤「' + tag + '」');
 
     for (let i = 0; i < names.length; i++) {
+      if (state.stop) break;
+      while (state.paused && !state.stop) await sleep(300);
       if (state.stop) break;
       const name = names[i];
       log('[' + (i + 1) + '/' + names.length + '] ' + name);
       let rec;
       try {
         const r = await addTagToRow({ idx: i + 1, name: name }, tag);
+        if (!r.ok) missing.push(name);
         rec = {
           idx: i + 1, name: name,
           status: r.ok ? '成功' : '失敗',
@@ -1050,7 +1070,10 @@
     const maxMs = (opts && opts.maxMs) || 8 * 60 * 1000;   // 總時間上限，避免跑太久
 
     function harvest() {
+      const visible = new Set();
       for (const r of scanRows()) {
+        if (visible.has(r.name)) collected.get(r.name).ambiguous = true;
+        visible.add(r.name);
         if (!collected.has(r.name)) collected.set(r.name, { idx: collected.size + 1, name: r.name, tags: r.tags, status: r.status, type: r.type, date: r.date });
       }
     }
@@ -1064,7 +1087,12 @@
       const before = collected.size;
 
       // 每一輪都做一次完整捲動（同時也能觸發部分 lazy-load）
-      await scrollLoadAll({ maxRounds: 40, settle: 400 });
+      const pass = await scrollLoadAll({ maxRounds: 120, settle: 400 });
+      // 捲回頂端後其餘列可能卸載，合併整輪快照。
+      for (const row of pass.collected) {
+        if (!collected.has(row.name)) collected.set(row.name, { ...row, idx: collected.size + 1 });
+        else if (row.ambiguous) collected.get(row.name).ambiguous = true;
+      }
       harvest();
 
       const after = collected.size;
@@ -1116,7 +1144,10 @@
     const heightAfterWarmup = container.scrollHeight;
 
     function harvest() {
+      const visible = new Set();
       for (const r of scanRows()) {
+        if (visible.has(r.name)) collected.get(r.name).ambiguous = true;
+        visible.add(r.name);
         if (!collected.has(r.name)) collected.set(r.name, { idx: collected.size + 1, name: r.name, tags: r.tags, status: r.status, type: r.type, date: r.date });
       }
     }
@@ -1134,7 +1165,7 @@
       const beforeTop = container.scrollTop;
 
       // 逐步往下捲（一次跳到底對虛擬清單常常無效）
-      const step = Math.max(300, Math.floor(container.clientHeight * 1.5));
+      const step = Math.max(1, Math.floor(container.clientHeight * 0.9));
       container.scrollTop = Math.min(container.scrollHeight, container.scrollTop + step);
       container.dispatchEvent(new Event('scroll', { bubbles: true }));
       await sleep(settle);
@@ -1365,11 +1396,16 @@
   /* ------------------------------ 主流程 ------------------------------ */
 
   async function openChat(entry) {
+    if (accountScope() !== account) throw new Error('帳號已變動');
     // 清單是虛擬化的：先找到目標列（不存在就先捲動讓它掛載），再點它的「聊天」
+    if (state.rows.some(r => r.name === entry.name && r.ambiguous) ||
+        state.rows.filter(r => r.name === entry.name).length > 1) throw new Error('同名聯絡人，已跳過');
     let target = null;
     for (let attempt = 0; attempt < 3 && !target; attempt++) {
       const rows = scanRows();
-      target = rows.find((r) => r.name === entry.name) || null;
+      const hits = rows.filter(r => r.name === entry.name);
+      if (hits.length > 1 || (hits.length && isRestricted(hits[0]))) throw new Error('同名或受限聯絡人');
+      target = hits[0];
       if (!target) {
         // 目標不在目前渲染範圍：反覆往清單底部捲，直到它出現
         const c = findScrollContainer();
@@ -1414,7 +1450,8 @@
     if (!sel) return '';
     const t = textOf(sel);
     // 該列的 innerText 會串上其他欄位，取最長的已知列名作為前綴比對依據
-    const hit = state.rows.find((r) => r.name && t.indexOf(r.name) === 0);
+    const hit = state.rows.filter(r => r.name && t.startsWith(r.name))
+      .sort((a, b) => b.name.length - a.name.length)[0];
     return hit ? hit.name : t.split('\n')[0].trim();
   }
 
@@ -1662,6 +1699,7 @@
         await openChat(entry);
         const holder = await waitComposer(7000);
         if (!holder) throw new Error('找不到輸入框（聊天室未載入？）');
+        if (accountScope() !== account || currentOpenName() !== entry.name) throw new Error('聊天室已變動');
         const r = await attachImageToComposer(state.image);
         rec = {
           idx: entry.idx, name: entry.name,
@@ -1719,6 +1757,7 @@
       const holder = await waitComposer(7000);
       if (!holder) throw new Error('找不到輸入框（等 7 秒仍未出現）');
       const composer = editorTarget(holder);
+      if (accountScope() !== account || currentOpenName() !== entry.name) throw new Error('聊天室已變動');
       await insertText(composer, state.text);
       await sleep(260);
       const got = normalize(composerText(composer));
@@ -1731,6 +1770,7 @@
 
       // 只有確認粘貼成功才送出，避免送出空訊息或殘留內容
       if (state.autoSend) {
+        if (accountScope() !== account || currentOpenName() !== entry.name) throw new Error('聊天室已變動');
         const s = await sendMessage(composer);
         if (s.ok) {
           rec.status = '成功';
@@ -1742,7 +1782,7 @@
         return rec;
       }
 
-      rec.status = '成功';
+      rec.status = '僅填入';
       rec.reason = '已粘貼，未發送';
       return rec;
     } catch (err) {
@@ -1795,7 +1835,8 @@
       if (!holder) throw new Error('找不到輸入框（聊天室未載入？）');
       const composer = editorTarget(holder);
 
-      const msg = renderGiftMessage(state.giftTemplate, entry.code);
+      const msg = renderGiftMessage(lockedTemplate, entry.code);
+      if (accountScope() !== account || currentOpenName() !== entry.name) throw new Error('聊天室已變動');
       await insertText(composer, msg);
       await sleep(260);
 
@@ -1806,39 +1847,36 @@
       }
 
       if (state.autoSend) {
+        if (accountScope() !== account || currentOpenName() !== entry.name) throw new Error('聊天室已變動');
+        rec.status = '待核對';
         const s = await sendMessage(composer);
         if (!s.ok) throw new Error('已填入但送出失敗（輸入框仍有內容）');
         rec.status = '成功';
         rec.reason = '已發送（' + s.how + '）';
       } else {
-        rec.status = '成功';
+        rec.status = '僅填入';
         rec.reason = '已填入，未送出（自動傳送已關閉）';
       }
       rec.at = new Date().toLocaleString();
       return rec;
     } catch (err) {
-      rec.status = '失敗';
+      if (rec.status !== '待核對') rec.status = '失敗';
       rec.reason = (err && err.message) || String(err);
       rec.at = new Date().toLocaleString();
       return rec;
     }
   }
 
-  // 批次發送禮包碼。onlyPending=true 時只處理帳本中未成功的（續跑）
-  async function runGiftBatch(onlyPending) {
+  // 試發與正式任務共用待處理佇列，不修改原始配對。
+  async function runGiftBatch(queue) {
     if (state.running) return;
-    const pairs = state.giftPairs || [];
-    if (!pairs.length) { log('⚠ 還沒有配對表，請先按「預覽配對」'); return; }
-
-    const done = giftDoneNames(state.giftLedger);
-    const queue = pairs.filter((p) => !(onlyPending && done[p.name]));
-    if (!queue.length) { log('✅ 沒有待處理的對象（全部已完成）'); return; }
-
+    if (!queue.length) return log('沒有待處理對象');
+    state.results = [];
     state.running = true;
     state.paused = false;
     state.stop = false;
     render();
-    log((onlyPending ? '續跑' : '開始發送禮包碼') + '：' + queue.length + ' 位' +
+    log('開始處理禮包碼' + '：' + queue.length + ' 位' +
         (state.autoSend ? '（會自動送出）' : '（只填入，不送出）'));
 
     for (let i = 0; i < queue.length; i++) {
@@ -1847,12 +1885,17 @@
       if (state.stop) break;
       const p = queue[i];
       log('[' + (i + 1) + '/' + queue.length + '] ' + p.name + ' → ' + p.code);
+      if (accountScope() !== account) { log('帳號已變動，已中止'); break; }
+      const at = state.giftLedger.findIndex(r => r.name === p.name && r.code === p.code);
+      const index = at < 0 ? state.giftLedger.length : at;
+      // 實發前先寫入待核對，意外關頁時不可自動重送。
+      if (state.autoSend) {
+        state.giftLedger[index] = { ...p, status: '待核對', reason: '發送中斷，請手動核對' };
+        if (!saveGiftState()) break;
+      }
       const rec = await sendGiftTo(p);
-
-      // 寫入帳本（同一位只留最新一筆）
-      const at = state.giftLedger.findIndex((r) => r.name === p.name);
-      if (at >= 0) state.giftLedger[at] = rec; else state.giftLedger.push(rec);
-      saveGiftState();                    // 每筆立刻持久化 → 可續跑
+      state.giftLedger[index] = rec;
+      if (!saveGiftState()) state.stop = true;
       record(rec);
       if (rec.status === '失敗') log('   ✗ ' + rec.reason);
       await waitBetween();
@@ -1890,6 +1933,11 @@
     statsEl.textContent =
       '聯絡人 ' + state.rows.length + ' 位 ｜ 已處理 ' + state.results.length +
       ' ｜ 成功 ' + s + ' ｜ 失敗 ' + f + (state.running ? ' ｜ 執行中' : '');
+    const panelRoot = statsEl.getRootNode();
+    if (!state.running) panelRoot.getElementById('pause').textContent = '暫停';
+    for (const el of panelRoot.querySelectorAll('input,textarea,button,select')) {
+      if (!['pause','stop','hide'].includes(el.id)) el.disabled = state.running || state.scanning;
+    }
     tableEl.innerHTML = '';
     for (const r of state.results) {
       const tr = document.createElement('tr');
@@ -1915,6 +1963,8 @@
         .hd button{cursor:pointer}
         .drag{display:inline-block;width:12px;text-align:center;cursor:nwse-resize;opacity:.85;font-size:12px}
         .bd{min-height:0}
+        /* 面板內容超高時由 .bd 捲動，保留訊息框拖曳設定的高度。 */
+        .bd > #txt{flex-shrink:0}
         textarea{display:block;min-height:44px;overflow:auto;resize:none}
         .log{min-height:50px;overflow:auto;flex:0 0 auto}
         .grip{height:9px;margin:1px 0 3px;border-radius:4px;background:repeating-linear-gradient(90deg,#cfd8dc 0 6px,transparent 6px 12px);cursor:ns-resize;flex:0 0 auto}
@@ -2013,7 +2063,7 @@
               <button id="tagrun" class="p" style="background:#2e7d32;border-color:#2e7d32">開始加標籤</button>
             </div>
             <textarea id="taglist" spellcheck="false" style="height:70px;font:11px monospace" placeholder="一行一個聯絡人名稱（依這份名單加標籤）"></textarea>
-            <div style="font-size:11px;color:#1b5e20">流程：點「新增標籤」→ 輸入標籤 → Enter → 點「儲存」，逐位處理。標籤名稱可用 <b>,</b> 分隔一次加多個（例：繁體,英語）。已有第一個標籤者會自動跳過。</div>
+            <div style="font-size:11px;color:#1b5e20">流程：點「新增標籤」→ 輸入標籤 → Enter → 點「儲存」，逐位處理。標籤名稱可用 <b>,</b> 分隔一次加多個（例：繁體,英語）。只補缺少的標籤。名單留空時，先預覽篩選結果再確認。</div>
           </div>
           <div class="stats" id="stats"></div>
           <div class="tbl"><table>
@@ -2025,6 +2075,21 @@
     document.documentElement.appendChild(host);
 
     const $ = (id) => root.getElementById(id);
+    function rangeRows() {
+      const from = parseInt($('from').value, 10) || 1;
+      const to = parseInt($('to').value, 10);
+      return state.rows.filter(r => r.idx >= from && (!(to > 0) || r.idx <= to));
+    }
+    root.addEventListener('click', e => {
+      if (e.target.closest('button') && !['hide','stop','kill'].includes(e.target.id) && accountScope() !== account) {
+        e.stopImmediatePropagation();
+        return log('帳號或頁面已變動，請重新整理');
+      }
+      if (state.scanning && e.target.closest('button') && e.target.id !== 'hide') {
+        e.stopImmediatePropagation();
+        log('請等待掃描完成');
+      }
+    }, true);
     logEl = $('log');
     statsEl = $('stats');
     tableEl = $('body');
@@ -2057,7 +2122,9 @@
     });
     if ($('fpreview')) $('fpreview').addEventListener('click', () => {
       if (!state.rows.length) state.rows = scanRows();
-      const s = filterStats(state.rows);
+      const scope = rangeRows();
+      const s = filterStats(scope);
+      log('掃描 ' + state.rows.length + ' 位，範圍內 ' + scope.length + ' 位');
       const pct = s.total ? Math.round((s.pass / s.total) * 100) : 0;
       log('── 篩選結果 ──');
       log('  總共 ' + s.total + ' 位　→　符合 ' + s.pass + ' 位（' + pct + '%）、不符合 ' + s.drop + ' 位');
@@ -2076,8 +2143,8 @@
       if (splitTerms(state.filterExclude).length) cond.push('排除含「' + splitTerms(state.filterExclude).join('/') + '」');
       log('  目前條件：' + (cond.length ? cond.join('、') : '（無，全部都會發）'));
       // 符合者的標籤分布（只列前 8 種）
-      const dist = {};
-      for (const r of state.rows) {
+      const dist = Object.create(null);
+      for (const r of scope) {
         if (!passesFilter(r)) continue;
         const t = String(r.tags || '').trim();
         const key = t || '（無標籤）';
@@ -2207,7 +2274,12 @@
       const passes = Math.max(1, parseInt($('passes').value, 10) || 2);
       log('反覆掃描載入清單中…（總共 ' + passes + ' 輪，請不要動滑鼠）');
       const before = uniqueNames();
-      const r = await scanUntilStable({ maxPasses: passes });
+      if (state.scanning) return;
+      state.scanning = true;
+      let r;
+      try { r = await scanUntilStable({ maxPasses: passes }); }
+      catch (err) { return log('掃描失敗：' + err.message); }
+      finally { state.scanning = false; render(); }
       state.rows = r.collected;
       state.results = [];
       log('共 ' + r.passes + ' 輪：可見 ' + before + ' → 收集到 ' + r.names + ' 位');
@@ -2256,7 +2328,7 @@
       }
       let to = parseInt($('to').value, 10) || state.rows.length;
       if (to <= 0 || to > state.rows.length) to = state.rows.length;
-      const inRange = state.rows.filter((r) => r.idx >= from && r.idx <= to);
+      const inRange = rangeRows();
       const kept = applyFilter(inRange);                       // 套用篩選
       const entries = kept.map((r) => ({ idx: r.idx, name: r.name, tags: r.tags }));
       if (inRange.length !== entries.length) {
@@ -2265,6 +2337,7 @@
       }
       if (!entries.length) return log('⚠ 篩選後沒有任何人符合，已中止（請調整篩選條件）');
       log('批次 ' + from + '–' + to + '，共 ' + entries.length + ' 位');
+      if (!state.text.trim()) return log('請先填寫訊息');
       runBatch(entries);
     });
     if ($('pause')) $('pause').addEventListener('click', () => {
@@ -2332,48 +2405,34 @@
     });
 
     // ---- 加標籤預覽 / 開始加標籤 ----
+    let lastTagPreview = '';
+    function tagSelection() {
+      const manual = parseTagList($('taglist').value);
+      const tag = $('tagname').value.trim();
+      const plan = planTags(state.rows, applyFilter(rangeRows()), manual, tag);
+      const source = manual.length ? '手動名單' : '篩選結果';
+      return { ...plan, tag, source, key: JSON.stringify([source, tag, plan.pending]) };
+    }
     if ($('tagpreview')) $('tagpreview').addEventListener('click', () => {
-      try {
-        state.rows = scanRows();
-        let names = parseTagList($('taglist').value);
-        let nameSource = '名單框';
-        if (!names.length) {
-          // 名單框留空 → 自動採用「已符合篩選」的完整名單
-          names = applyFilter(state.rows).map((r) => r.name);
-          nameSource = '篩選後的全部對象';
-        }
-        const have = state.rows.map((r) => r.name);
-        const hit = names.filter((n) => have.indexOf(n) >= 0);
-        const miss = names.filter((n) => have.indexOf(n) < 0);
-        const tag = ($('tagname').value || 'VIP').trim();
-        const already = state.rows.filter((r) =>
-          names.indexOf(r.name) >= 0 && tagRegex(tag).test(r.tags || ''));
-        log('── 加標籤預覽 ──');
-        log('名單來源：' + nameSource + '（' + names.length + ' 位）');
-        log('  畫面上找得到 ' + hit.length + ' 位，找不到 ' + miss.length + ' 位');
-        log('已有「' + tag + '」標籤：' + already.length + ' 位（會自動跳過）');
-        if (miss.length) log('  找不到（前 10）：' + miss.slice(0, 10).join('、'));
-        log('  ⚠ 若「找不到」很多，請先按「掃描全部（反覆載入）」把清單載完');
-        beacon('tagpreview', {
-          listCount: names.length, found: hit.length, missing: miss.length,
-          already: already.length, missingSample: miss.slice(0, 20)
-        });
-      } catch (err) {
-        log('✗ 加標籤預覽發生錯誤：' + ((err && err.message) || err));
-      }
+      if (state.running) return;
+      if (!state.rows.length) state.rows = scanRows();
+      const p = tagSelection();
+      if (!parseTagNames(p.tag).length) return log('請填寫標籤名稱');
+      lastTagPreview = p.key;
+      log(p.source + ' ' + p.names.length + ' 位，已齊全 ' + p.already.length +
+        '，找不到 ' + p.missing.length + '，同名 ' + p.ambiguous.length + '，待加 ' + p.pending.length);
+      beacon('tagpreview', { listCount: p.names.length, missing: p.missing.length, already: p.already.length });
     });
-
     if ($('tagrun')) $('tagrun').addEventListener('click', () => {
-      try {
-        if (state.running) return log('已有工作在進行中，請先停止');
-        const names = parseTagList($('taglist').value);
-        const tag = ($('tagname').value || '').trim() || 'VIP';
-        if (!names.length) return log('⚠ 名單是空的，請在文字框貼上聯絡人名單');
-        log('⚠ 即將為 ' + names.length + ' 位加上標籤「' + tag + '」');
-        runTagBatch(names, tag);
-      } catch (err) {
-        log('✗ 開始加標籤時發生錯誤：' + ((err && err.message) || err));
-      }
+      if (state.running) return;
+      if (!state.rows.length) state.rows = scanRows();
+      const p = tagSelection();
+      if (!parseTagNames(p.tag).length || !p.pending.length) return log('請核對標籤和名單，沒有可處理的對象');
+      if (p.source === '篩選結果' && lastTagPreview !== p.key) return log('名單留空或條件變動，請先預覽符合');
+      if (!window.confirm(p.source + '：為 ' + p.pending.length + ' 位補加「' + p.tag +
+          '」？已跳過 ' + (p.names.length - p.pending.length) + ' 位。')) return;
+      lastTagPreview = '';
+      runTagBatch(p.pending, p.tag);
     });
 
     // 各文字框的拖曳把手
@@ -2503,10 +2562,7 @@
         if (!getImage()) return log('⚠ 請先按「選擇圖片」選一張圖');
         if (!state.rows.length) state.rows = scanRows();
         if (!state.rows.length) return log('沒有名單，請先按「掃描全部（反覆載入）」');
-        const from = parseInt(($('from') && $('from').value) || '1', 10) || 1;
-        let to = parseInt(($('to') && $('to').value) || '0', 10) || state.rows.length;
-        if (to <= 0 || to > state.rows.length) to = state.rows.length;
-        const inRange = state.rows.filter((r) => r.idx >= from && r.idx <= to);
+        const inRange = rangeRows();
         const kept = applyFilter(inRange);
         const entries = kept.map((r) => ({ idx: r.idx, name: r.name, tags: r.tags }));
         log('篩選後將發圖給 ' + entries.length + ' 位（原 ' + inRange.length + ' 位）');
@@ -2528,6 +2584,9 @@
       el.style.color = dup.length ? '#b71c1c' : '#6a1b9a';
     }
 
+    if (!previous && loadSaved('lbp_gift_state_v1'))
+      log('⚠ 偵測到舊版帳本，無法確認所屬帳號，請先核對舊紀錄避免重發');
+    if (previous) log('已載入帳本，續跑前請重新掃描及預覽配對');
     if ($('giftcodes')) $('giftcodes').value = state.giftCodesText || '';
     if ($('giftcodes')) $('giftcodes').addEventListener('input', (e) => {
       state.giftCodesText = e.target.value;
@@ -2541,18 +2600,24 @@
     });
     giftRefreshInfo();
 
+    const filterKey = () => JSON.stringify([$('from').value, $('to').value, state.friendOnly,
+      state.filterInclude, state.filterExclude, state.filterNames]);
     if ($('giftpreview')) $('giftpreview').addEventListener('click', () => {
       try {
+        if (state.running || accountScope() !== account) return log('請確認帳號並等待任務結束');
+        state.giftPairs = [];
         const codes = parseCodes($('giftcodes').value);
         if (!codes.length) return log('⚠ 請先貼上禮包碼（一行一個）');
         if (!state.rows.length) state.rows = scanRows();
         if (!state.rows.length) return log('⚠ 沒有名單，請先按「掃描全部（反覆載入）」');
-        const from = parseInt(($('from') && $('from').value) || '1', 10) || 1;
-        let to = parseInt(($('to') && $('to').value) || '0', 10) || state.rows.length;
-        if (to <= 0 || to > state.rows.length) to = state.rows.length;
-        const inRange = state.rows.filter((r) => r.idx >= from && r.idx <= to);
+        const inRange = rangeRows();
         const kept = applyFilter(inRange);
         const r = buildGiftPairs(codes, kept);
+        if (kept.some(row => row.ambiguous || state.rows.filter(x => x.name === row.name).length > 1))
+          return log('有同名聯絡人，請先排除再配對');
+        lockedCodes = $('giftcodes').value;
+        lockedTemplate = state.giftTemplate;
+        lockedFilter = filterKey();
         state.giftPairs = r.pairs;
         state.giftCodes = codes;
         saveGiftState();
@@ -2578,44 +2643,38 @@
       }
     });
 
-    if ($('gifttest')) $('gifttest').addEventListener('click', () => {
-      try {
-        if (state.running) return log('已有工作在進行中，請先停止');
-        if (!state.giftPairs.length) return log('⚠ 請先按「預覽配對」建立配對表');
-        state.giftPairs = state.giftPairs.slice(0, 3);
-        log('⚠ 試發前 3 位（' + state.giftPairs.map((p) => p.name).join('、') + '）');
-        runGiftBatch(false);
-      } catch (err) { log('✗ 試發啟動失敗：' + ((err && err.message) || err)); }
-    });
-
-    if ($('giftrun')) $('giftrun').addEventListener('click', () => {
-      try {
-        if (state.running) return log('已有工作在進行中，請先停止');
-        if (!state.giftPairs.length) return log('⚠ 請先按「預覽配對」建立配對表');
-        const dup = findDuplicateCodes(state.giftCodes || []);
-        if (dup.length && !window.confirm('偵測到 ' + dup.length + ' 個重複的禮包碼，同一個碼會發給兩個人。\n仍要繼續嗎？')) {
-          return log('已取消（重複的碼未處理）');
-        }
-        log('⚠ 即將對 ' + state.giftPairs.length + ' 位發送各自的禮包碼');
-        runGiftBatch(false);
-      } catch (err) { log('✗ 啟動失敗：' + ((err && err.message) || err)); }
-    });
-
-    if ($('giftresume')) $('giftresume').addEventListener('click', () => {
-      try {
-        if (state.running) return log('已有工作在進行中，請先停止');
-        if (!state.giftPairs.length) return log('⚠ 沒有可續跑的配對表（帳本為空？）');
-        const done = giftDoneNames(state.giftLedger);
-        const left = state.giftPairs.filter((p) => !done[p.name]).length;
-        log('續跑：待處理 ' + left + ' 位（已成功 ' + (state.giftPairs.length - left) + ' 位會跳過）');
-        runGiftBatch(true);
-      } catch (err) { log('✗ 續跑失敗：' + ((err && err.message) || err)); }
-    });
+    function beginGift(test) {
+      if (state.running) return;
+      if (!state.giftPairs.length || lockedCodes !== $('giftcodes').value ||
+          lockedTemplate !== state.giftTemplate || filterKey() !== lockedFilter || accountScope() !== account)
+        return log('請先重新預覽配對');
+      const current = buildGiftPairs(state.giftCodes, applyFilter(rangeRows())).pairs;
+      if (JSON.stringify(current) !== JSON.stringify(state.giftPairs))
+        return log('名單已變動，請重新預覽配對');
+      const queue = pendingGifts(state.giftPairs, state.giftLedger, test);
+      if (queue.some(p => state.giftLedger.some(r => r.code === p.code && r.name !== p.name &&
+          ['成功','待核對'].includes(r.status)))) return log('部分碼已配給其他人，請先匯出並核對帳本');
+      if (state.autoSend && loadSaved('lbp_gift_state_v1') &&
+          !window.confirm('舊版帳本無法判斷帳號，未自動合併。請先核對，確認不會重發？')) return;
+      if (!queue.length) return log('沒有待處理的配對，請核對帳本（已成功或待核對者不重發）');
+      if (findDuplicateCodes(state.giftCodes).length && !window.confirm('有重複禮包碼，仍要繼續嗎？')) return;
+      if (state.giftLedger.some(r => r.status === '待核對'))
+        log('⚠ 待核對的配對已跳過，請匯出帳本確認');
+      const label = state.autoSend ? '實際發送，無法收回' : '僅填入，不送出';
+      if (!window.confirm(label + '：' + queue.length + ' 位，' +
+          queue.slice(0, 3).map(p => p.name).join('、') + (queue.length > 3 ? '…' : '') + '，繼續？')) return;
+      runGiftBatch(queue);
+    }
+    if ($('gifttest')) $('gifttest').addEventListener('click', () => beginGift(true));
+    if ($('giftrun')) $('giftrun').addEventListener('click', () => beginGift(false));
+    if ($('giftresume')) $('giftresume').addEventListener('click', () => beginGift(false));
 
     if ($('giftreport')) $('giftreport').addEventListener('click', () => { exportGiftReport(); });
 
     if ($('giftclearbook')) $('giftclearbook').addEventListener('click', () => {
       if (!window.confirm('確定要清除發送帳本嗎？清除後「續跑未完成」將無法判斷已發送對象。')) return;
+      if (state.running) return;
+      state.giftPairs = [];
       state.giftLedger = [];
       state.results = [];
       clearGiftState();
