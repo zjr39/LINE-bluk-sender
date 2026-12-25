@@ -977,7 +977,6 @@
       while (state.paused && !state.stop) await sleep(300);
       if (state.stop) break;
       const name = names[i];
-      log('[' + (i + 1) + '/' + names.length + '] ' + name);
       let rec;
       try {
         const r = await addTagToRow({ idx: i + 1, name: name }, tag);
@@ -991,7 +990,6 @@
         rec = { idx: i + 1, name: name, status: '失败', reason: (err && err.message) || String(err) };
       }
       record(rec);
-      if (rec.status === '失败') log('   ✗ ' + rec.reason);
       await sleep(250);
     }
 
@@ -1291,7 +1289,10 @@
             result = { ...entry, status:'失败', reason:err.message, ok:false, steps:[] };
           }
         }
-        if (!gate.blocked) return result;
+        if (!gate.blocked) {
+          if (gate.sentAt && (result.status === '成功' || result.sent === true)) result.sentAt = gate.sentAt;
+          return result;
+        }
         const decision = state.stop ? 'stop' : await new Promise(resolve => {
           gate.resolve = resolve;
           render();
@@ -1303,6 +1304,7 @@
         }
         if (decision === 'stop') break;
         gate.attempted = false;
+        gate.sentAt = null;
         gate.blocked = false;
         state.paused = false;
         render();
@@ -1732,11 +1734,17 @@
     return { ok: true };
   }
 
+  // 记录触发发送的本地时间，不把等待确认和换人间隔算进去。
+  function markSendTime() {
+    if (limitGate) limitGate.sentAt = new Date().toTimeString().slice(0, 8);
+  }
+
   // 送出圖片：設定檔案 → 處理確認彈窗 → 等預覽出現
   async function sendImage(image) {
     const steps = [];
     checkLimit();
     if (limitGate) limitGate.attempted = true;
+    markSendTime();
     const a = applyImageToInput(image);
     if (!a.ok) return { ok: false, steps, reason: a.reason };
     steps.push('已设置文件');
@@ -1749,6 +1757,7 @@
       const btn = findConfirmSendButton();
       if (btn) {
         steps.push('出现确认弹窗');
+        markSendTime();
         try { btn.click(); } catch (e) {}
         confirmed = true;
         steps.push('已按「传送」');
@@ -1799,7 +1808,6 @@
       if (state.stop) break;
       while (state.paused && !state.stop) await sleep(300);
       if (state.stop) break;
-      log('[' + entry.idx + '] 发图给 ' + entry.name);
       const rec = await guardedContact(entry, async () => {
         let rec;
         try {
@@ -1810,7 +1818,7 @@
           const r = await attachImageToComposer(state.image);
           rec = {
             idx: entry.idx, name: entry.name,
-          status: r.ok ? '成功' : '失败',
+            status: r.ok ? (r.sent ? '成功' : '待核对') : '失败',
             reason: r.ok ? ((r.sent === false ? '已附加未送出（' : '已发图（') + r.steps.join(' → ') + '）') : r.reason
           };
         } catch (err) {
@@ -1819,7 +1827,6 @@
         return rec;
       }, true);
       record(rec);
-      if (rec.status === '失败') log('   ✗ ' + rec.reason);
 
     }
 
@@ -1839,6 +1846,7 @@
       key: 'Enter', code: 'Enter', keyCode: 13, which: 13,
       bubbles: true, cancelable: true, composed: true
     };
+    markSendTime();
     try { composer.dispatchEvent(new KeyboardEvent('keydown', opts)); } catch (e) {}
     try { composer.dispatchEvent(new KeyboardEvent('keypress', opts)); } catch (e) {}
     try { composer.dispatchEvent(new KeyboardEvent('keyup', opts)); } catch (e) {}
@@ -1852,6 +1860,7 @@
     checkLimit();
     const btn = findSendButton();
     if (btn) {
+      markSendTime();
       try { btn.click(); } catch (e) {}
       const t1 = Date.now();
       while (Date.now() - t1 < 2500) {
@@ -1917,10 +1926,8 @@
       if (state.stop) break;
       while (state.paused && !state.stop) await sleep(300);
       if (state.stop) break;
-      log('处理 #' + entry.idx + ' ' + entry.name);
       const rec = await guardedContact(entry, () => processOne(entry));
       record(rec);
-      if (rec.status === '失败') log('   ✗ ' + rec.reason);
 
     }
     state.running = false;
@@ -1999,7 +2006,6 @@
       while (state.paused && !state.stop) await sleep(300);
       if (state.stop) break;
       const p = queue[i];
-      log('[' + (i + 1) + '/' + queue.length + '] ' + p.name + ' → ' + p.code);
       if (accountScope() !== account) { log('账号已变动，已中止'); break; }
       const at = state.giftLedger.findIndex(r => r.name === p.name && r.code === p.code);
       const index = at < 0 ? state.giftLedger.length : at;
@@ -2012,7 +2018,6 @@
       state.giftLedger[index] = rec;
       if (!saveGiftState()) state.stop = true;
       record(rec);
-      if (rec.status === '失败') log('   ✗ ' + rec.reason);
 
     }
 
@@ -2028,7 +2033,16 @@
 
   /* ------------------------------ 介面 ------------------------------ */
 
-  let logEl, statsEl, tableEl;
+  let logEl, statsEl, tableEl, displayedResults;
+  let displayedCount = 0;
+
+  function syncRecordTable() {
+    if (displayedResults === state.results) return;
+    displayedResults = state.results;
+    displayedCount = 0;
+    tableEl.replaceChildren();
+    tableEl.getRootNode().getElementById('codehead').hidden = true;
+  }
 
   function log(msg, red = false) {
     const line = document.createElement('div');
@@ -2037,7 +2051,11 @@
     if (logEl) {
       if (!red && /✗|失败|请先|没有|已完成|结束|中止|请核对|同名/.test(msg) && !msg.includes('只有 '))
         logEl.getRootNode().getElementById('hint').textContent = msg.slice(0,100);
-      logEl.appendChild(line);
+      syncRecordTable();
+      const cell = tableEl.insertRow().insertCell();
+      cell.colSpan = tableEl.getRootNode().getElementById('codehead').hidden ? 5 : 6;
+      cell.className = 'event';
+      cell.appendChild(line);
       logEl.scrollTop = logEl.scrollHeight;
     }
     console.log('[LINE 批量粘贴] ' + msg);
@@ -2059,17 +2077,20 @@
         el.disabled = state.running || state.scanning;
       }
     }
-    tableEl.innerHTML = '';
-    for (const r of state.results) {
-      const tr = document.createElement('tr');
-      for (const v of [r.idx, r.name, r.status, r.reason]) {
-        const td = document.createElement('td');
-        td.textContent = v;
-        td.style.cssText = 'padding:2px 6px;border-bottom:1px solid #eee;font-size:11px;';
-        tr.appendChild(td);
+    syncRecordTable();
+    while (displayedCount < state.results.length) {
+      const r = state.results[displayedCount++];
+      const tr = tableEl.insertRow();
+      const codeHead = panelRoot.getElementById('codehead');
+      if (r.code && codeHead.hidden) {
+        codeHead.hidden = false;
+        for (const cell of tableEl.querySelectorAll('.event')) cell.colSpan = 6;
       }
-      if (r.status === '待核对') tr.style.color = '#c1121f';
-      tableEl.appendChild(tr);
+      for (const v of [r.idx, r.name, r.sentAt || '—', r.code || '—', r.status, r.reason]) {
+        tr.insertCell().textContent = v ?? '';
+      }
+      if (r.status === '待核对' || r.status === '失败') tr.style.color = '#c1121f';
+      logEl.scrollTop = logEl.scrollHeight;
     }
     onRender();
   }
@@ -2103,12 +2124,19 @@
         .d,.warn{color:#ac3615}label{display:flex;align-items:center;gap:5px;white-space:nowrap}input[type=checkbox]{accent-color:#07864c}
         input[type=number]{width:70px;padding:4px}input[type=text]{width:100%}.fill{flex:1;min-width:108px}
         textarea{display:block;min-height:44px;overflow:auto;resize:vertical;width:100%;height:76px;margin-top:7px;flex-shrink:0}
-        textarea,input[type=text],.log,.tbl,#pairs{-webkit-user-select:text;user-select:text}
+        textarea,input[type=text],.tbl,#pairs{-webkit-user-select:text;user-select:text}
         .copy{font-size:13px;padding:4px 9px}
         #txt{height:125px}#giftcodes{height:92px}
         .grip{height:10px;cursor:ns-resize;background:repeating-linear-gradient(90deg,#b7cbc4 0 5px,transparent 5px 10px);background-clip:content-box;padding:2px 0;margin:4px 0}
         .grip:hover{background:var(--ink,#087348)}details[open]>summary,.gap{margin-bottom:8px}summary{font-weight:600}
-        .log,.tbl{font-size:12px;overflow:auto;overflow-wrap:anywhere}.log{height:110px;min-height:50px}.tbl{max-height:160px}
+        .tbl{font-size:11px;overflow:auto;overflow-wrap:anywhere;height:240px;min-height:50px}
+        .tbl table{border-spacing:0;table-layout:fixed}
+        .tbl th,.tbl td{padding:3px 4px;border-bottom:1px solid #eee;vertical-align:top}
+        .tbl th{position:sticky;top:0;background:#f4f8f6}
+        .tbl th:first-child{width:34px}.tbl th:nth-child(3){width:62px}.tbl th:nth-child(5){width:48px}
+        .tbl td:nth-child(3){font-variant-numeric:tabular-nums}
+        .tbl table:has(#codehead[hidden]) td:nth-child(4){display:none}
+        .tbl .event{color:#47645c;font-size:12px}
         table{width:100%;text-align:left}.stats,.meta,small{font-size:13px}.meta{color:#47645c}
         .note{flex:none;max-height:85%;overflow:auto;border-top:1px solid #dae6df;padding:12px 14px;background:#f7faf9}.note .p{flex:1;padding:9px}
         #meter{font-size:13px;font-variant-numeric:tabular-nums;margin-bottom:6px}
@@ -2177,7 +2205,9 @@
             <button id="downloadcsv" class="text p">导出 CSV</button></div>
             <button id="expcontacts" hidden>导出联系人</button><button id="export" hidden>导出结果</button><button id="giftreport" hidden>导出账本</button>
           </div>
-          <details id="records"><summary>执行记录</summary><div id="lastbatch"></div><div id="stats" class="stats"></div><div class="tbl"><table><thead><tr><th>#</th><th>联系人</th><th>状态</th><th>原因</th></tr></thead><tbody id="body"></tbody></table></div><div id="log" class="log"></div></details>
+          <details id="records"><summary>执行记录</summary><div id="lastbatch"></div><div id="stats" class="stats"></div>
+            <div id="log" class="tbl"><table><thead><tr><th>#</th><th>联系人</th><th title="工具触发发送的本地时间，非送达时间">发送时间</th><th id="codehead" hidden>礼包码</th><th>状态</th><th>原因</th></tr></thead><tbody id="body"></tbody></table></div>
+          </details>
           <details id="options"><summary>设置与诊断</summary><div class="row"><label>扫描轮数<input id="passes" type="number" min="1" max="60" value="2"></label><button id="scan">仅扫当前</button><button id="dbg">检查输入框</button><button id="imgprobe">发图探测</button></div></details>
         </div>
         <div class="note text">
@@ -2208,7 +2238,7 @@
     const selectedText = field => field.value.slice(field.selectionStart, field.selectionEnd);
     for (const type of ['selectstart','contextmenu','keydown','keyup']) {
       root.addEventListener(type, e => {
-        if (!e.target.matches(editable + ',.log,.log *,.tbl * ,#pairs')) return;
+        if (!e.target.matches(editable + ',.tbl,.tbl *,#pairs')) return;
         if (type.startsWith('key') && !((e.ctrlKey || e.metaKey) && /^(a|c|Insert)$/i.test(e.key))) return;
         e.stopPropagation();
       });
@@ -2301,10 +2331,10 @@
     });
 
     // 為某個框加上下方拖曳把手（自製，不受 max-height 限制）
-    function attachGrip(el, key, minH, maxH) {
+    function attachGrip(el, key, minH, maxH, defaultH = 60) {
       if (!el || !el.parentNode) return null;
       const saved = parseInt(loadSaved(key), 10);
-      el.style.height = Math.min(maxH, Math.max(minH, saved > 0 ? saved : el.getBoundingClientRect().height || 60)) + 'px';
+      el.style.height = Math.min(maxH, Math.max(minH, saved > 0 ? saved : el.getBoundingClientRect().height || defaultH)) + 'px';
       el.style.overflow = 'auto';
 
       const grip = document.createElement('div');
@@ -2606,7 +2636,7 @@
     if ($('fnames')) attachGrip($('fnames'), 'lbp_fnames_h', 60, 360);
     attachGrip($('txt'), 'lbp_msg_h', 44, 360);
     attachGrip($('taglist'), 'lbp_taglist_h', 44, 360);
-    attachGrip(logEl, 'lbp_log_h', 50, 360);
+    attachGrip(logEl, 'lbp_records_h', 90, 480, 240);
     if ($('gifttpl')) attachGrip($('gifttpl'), 'lbp_gifttpl_h', 60, 360);
     if ($('giftcodes')) attachGrip($('giftcodes'), 'lbp_giftcodes_h', 60, 360);
 
@@ -2724,7 +2754,7 @@
           if (currentOpenName() !== recipient || accountScope() !== account) throw new Error('聊天室已变动');
           return sendImage(img);
         }, true, false);
-        record({idx:selected[0].idx, name:recipient, status:r.status || (r.ok && r.sent ? '成功' : r.ok ? '待核对' : '失败'),
+        record({idx:selected[0].idx, name:recipient, sentAt:r.sentAt, status:r.status || (r.ok && r.sent ? '成功' : r.ok ? '待核对' : '失败'),
           reason:r.reason || (r.sent ? '图片已发送' : '请核对发送状态')});
         if (r.ok) {
           log('  ✅ 图片已送出（' + r.steps.join(' → ') + '）');
