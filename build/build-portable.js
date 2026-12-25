@@ -1,4 +1,4 @@
-// Package only the experimental files. Never copy runtime data.
+// Package only the production files. Never copy runtime data.
 const fs = require('node:fs');
 const path = require('node:path');
 const root = path.resolve(__dirname, '..');
@@ -12,4 +12,4 @@ for (const file of ['离线体验.html','start-server.cmd','snippet/line-bulk-pa
     fs.writeFileSync(dest,fs.readFileSync(src,'utf8').replace('../离线体验.html','离线体验.html'));
   } else fs.copyFileSync(src,dest);
 }
-console.log('已生成体验版',output);
+console.log('已生成正式版',output);

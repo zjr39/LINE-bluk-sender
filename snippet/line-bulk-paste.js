@@ -1,4 +1,4 @@
-// LINE 批量助手体验版。与原版共用互斥标记，分开保存设置。
+// LINE 批量助手。沿用正式版设置和账号账本，离线演示独立存储。
 (() => {
   'use strict';
 
@@ -9,8 +9,8 @@
   }
   window[KEY] = true;
 
-  const storagePrefix = 'line_experiment:' + (location.protocol === 'file:' ? 'demo' : location.pathname.split('/')[1]) + ':';
   const demo = location.protocol === 'file:';
+  const storagePrefix = demo ? 'line_demo:' : '';
   let batchTotal = 0;
   let onRender = () => {};
   const DEFAULT_TEXT = '';
@@ -76,7 +76,7 @@
     return r.width > 0 && r.height > 0;
   };
 
-  // 体验版不上传或写入客户日志。
+  // 不上传或写入客户日志。
   function beacon() {}
 
   function record(rec) {
@@ -499,7 +499,15 @@
   let lockedTemplate = '';
   let lockedFilter = '';
   const previous = loadGiftState();
-  if (previous && Array.isArray(previous.ledger)) state.giftLedger = previous.ledger;
+  // 回滚时旧版也必须识别待核对记录，磁盘沿用旧状态，界面使用简体。
+  const ledgerStatuses = [['待核對','待核对'], ['僅填入','仅填入'], ['失敗','失败']];
+  function convertLedger(records, from) {
+    return records.map(r => {
+      const pair = ledgerStatuses.find(p => p[from] === r.status);
+      return pair ? { ...r, status: pair[1-from] } : r;
+    });
+  }
+  if (previous && Array.isArray(previous.ledger)) state.giftLedger = convertLedger(previous.ledger, 0);
   // 重新整理后必須重新預覽，不能直接對上一次的名單發送。
   function pendingGifts(pairs, ledger, test) {
     const subset = test ? pairs.slice(0, 3) : pairs;
@@ -513,7 +521,7 @@
         at: new Date().toISOString(),
         template: state.giftTemplate,
         pairs: state.giftPairs,
-        ledger: state.giftLedger
+        ledger: convertLedger(state.giftLedger, 1)
       }));
       return true;
     } catch (e) { log('⚠ 账本无法储存，请导出并核对后再继续'); return false; }
@@ -1945,7 +1953,7 @@
         .panel:has(.bd[style*="display: none"]){height:auto!important}
       </style>
       <div class="panel" lang="zh-CN">
-        <div class="hd"><span>LINE 批量助手　<small>体验版</small></span><span><span id="drag" class="drag" title="调整面板大小">◢</span> <button id="hide" title="收起">−</button><button id="kill" title="关闭">×</button></span></div>
+        <div class="hd"><span>LINE 批量助手<small></small></span><span><span id="drag" class="drag" title="调整面板大小">◢</span> <button id="hide" title="收起">−</button><button id="kill" title="关闭">×</button></span></div>
         <div class="bd">
           <section class="yellow">
             <div class="row gap"><b>联系人与筛选</b><button id="scanall">开始扫描</button></div>

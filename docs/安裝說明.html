@@ -1,8 +1,8 @@
-<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><title>安装 LINE 批量助手体验版</title>
+<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><title>安装 LINE 批量助手正式版</title>
 <style>body{max-width:680px;margin:7% auto;font:16px/1.9 "Microsoft YaHei",sans-serif;color:#253832}a{color:#086640}a#bm{display:inline-block;padding:10px 24px;color:white;background:#07864c;border-radius:8px}textarea{width:100%}strong{color:#a32c10}</style>
-<h1>LINE 批量助手 · 体验版</h1><p>只想体验界面？请先打开 <a href="../离线体验.html">离线体验</a>，无需安装。</p>
-<ol><li>在 LINE-UI 文件夹双击 start-server.cmd，保持服务窗口开启。<div id="status">正在检查 8766…</div></li>
-<li>把下面的绿色按钮拖到书签栏，保留原版书签。<p><a id="bm" href="javascript:void(fetch('http://127.0.0.1:8766/snippet.js',{cache:'no-store'}).then(function(r){if(!r.ok)throw Error();return r.text()}).then(function(c){(new Function(c))()}).catch(function(){alert('请检查体验版 8766 服务')}))">LINE 助手 · 体验版</a></p></li>
-<li>在 LINE 联系人页刷新后选择体验版书签。完成任务后再切换版本。<strong>在线操作会真实发送或修改标签，两版不共享发送记录，请勿交叉续跑。</strong></li></ol>
+<h1>LINE 批量助手 · 正式版</h1><p>只想体验界面？请先打开 <a href="../离线体验.html">离线体验</a>，无需安装。</p>
+<ol><li>在 项目文件夹双击 start-server.cmd，保持服务窗口开启。<div id="status">正在检查 8765…</div></li>
+<li>把下面的绿色按钮拖到书签栏，已有 8765 书签可继续使用。<p><a id="bm" href="javascript:void(fetch('http://127.0.0.1:8765/snippet.js',{cache:'no-store'}).then(function(r){if(!r.ok)throw Error();return r.text()}).then(function(c){(new Function(c))()}).catch(function(){alert('请检查正式版 8765 服务')}))">LINE 批量助手</a></p></li>
+<li>在 LINE 联系人页刷新后选择正式版书签。完成任务后再切换版本。<strong>在线操作会真实发送或修改标签，两版不共享发送记录，请勿交叉续跑。</strong></li></ol>
 <p>手动添加书签时可复制以下地址</p><textarea readonly rows="5" id="addr"></textarea>
-<script>document.querySelector('#addr').value=document.querySelector('#bm').getAttribute('href');fetch('http://127.0.0.1:8766/ping').then(r=>r.json()).then(o=>document.getElementById('status').textContent=o.version==='ui'?'体验版已启动':'请核对服务版本').catch(()=>document.getElementById('status').textContent='未检测到体验版，启动后刷新本页。')</script></html>
+<script>document.querySelector('#addr').value=document.querySelector('#bm').getAttribute('href');fetch('http://127.0.0.1:8765/ping').then(r=>r.json()).then(o=>document.getElementById('status').textContent=o.ok?'正式版已启动':'请核对服务版本').catch(()=>document.getElementById('status').textContent='未检测到正式版，启动后刷新本页。')</script></html>

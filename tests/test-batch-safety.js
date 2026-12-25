@@ -7,6 +7,11 @@ const source = fs.readFileSync(file, 'utf8');
 const cut = source.lastIndexOf("  if (document.readyState");
 assert(cut > 0);
 const data = new Map();
+const ledgerKey = 'lbp_gift_state_v2:/demo';
+data.set(ledgerKey, JSON.stringify({pairs:[],ledger:[
+  {name:'Sample',code:'001',status:'待核對'},
+  {name:'Draft',code:'002',status:'僅填入'}
+]}));
 const sandbox = {
   console: { log() {}, table() {} },
   location: { pathname: '/demo/contacts' },
@@ -33,6 +38,11 @@ vm.runInNewContext(source.slice(0,cut).replace('const composerText', 'let compos
 })();`,sandbox);
 (async () => {
   const { state, planTags, pendingGifts, runGiftBatch, sent, scanUntilStable, missingTags } = sandbox.window;
+  assert.equal(state.giftLedger[0].status,'待核对');
+  assert.equal(state.giftLedger[1].status,'仅填入');
+  assert.equal(pendingGifts(state.giftLedger,state.giftLedger).length,1);
+  const saved = state.giftLedger;
+  state.giftLedger = [];
   const rows = (await scanUntilStable({maxPasses:2})).collected;
   assert.equal(rows.length,126);
   assert.equal(rows[125].idx,126);
@@ -61,5 +71,11 @@ vm.runInNewContext(source.slice(0,cut).replace('const composerText', 'let compos
   assert.equal(pendingGifts([{...pairs[0],code:'other'}], state.giftLedger).length,1);
   assert.equal(pendingGifts(pairs,[{...pairs[1],status:'待核对'}]).length,17);
   assert.equal(JSON.parse([...data.values()].pop()).pairs.length,18);
+  state.giftLedger.push(...saved);
+  state.autoSend = false;
+  await runGiftBatch([{name:'Extra',code:'003'}]);
+  const stored = JSON.parse(data.get(ledgerKey)).ledger;
+  assert.equal(stored.find(r=>r.name==='Sample').status,'待核對');
+  assert.equal(stored.find(r=>r.name==='Extra').status,'僅填入');
   console.log('Offline scan, tagging, gift trial, draft, ledger and resume checks passed');
 })().catch(e=>{ console.error(e); process.exitCode=1; });
