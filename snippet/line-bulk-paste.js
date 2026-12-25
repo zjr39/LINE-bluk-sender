@@ -977,6 +977,7 @@
       while (state.paused && !state.stop) await sleep(300);
       if (state.stop) break;
       const name = names[i];
+      showProcessing({idx:i + 1, name});
       let rec;
       try {
         const r = await addTagToRow({ idx: i + 1, name: name }, tag);
@@ -1230,7 +1231,7 @@
     const root = logEl.getRootNode();
     root.getElementById('records').open = true;
     root.getElementById('retrylimit').checked = false;
-    log('检测到消息限制，已暂停。请核对第 ' + gate.entry.idx + ' 位的聊天记录，解除后点击「核对填入」。', true);
+    log('检测到消息限制，已暂停。请核对第 ' + gate.entry.idx + ' 位聊天记录。解除后点「核对填入」。', true);
     render();
     logEl.scrollTop = logEl.scrollHeight;
   }
@@ -1247,6 +1248,7 @@
   // 发送动作已发生时不根据输入框清空推断成功，默认不重发。
   async function guardedContact(entry, action, image = false, delay = true) {
     if (typeof document === 'undefined') return action();
+    showProcessing(entry);
     const gate = { entry, image, blocked:false, attempted:false, resolve:null };
     limitGate = gate;
     const docs = collectDocs();
@@ -1922,6 +1924,7 @@
     state.stop = false;
     state.results = [];
     render();
+    log('开始处理文字：' + entries.length + ' 位' + (state.autoSend ? '（会自动送出）' : '（只填入，不送出）'));
     for (const entry of entries) {
       if (state.stop) break;
       while (state.paused && !state.stop) await sleep(300);
@@ -2033,28 +2036,54 @@
 
   /* ------------------------------ 介面 ------------------------------ */
 
-  let logEl, statsEl, tableEl, displayedResults;
+  let logEl, statsEl, tableEl, displayedResults, processingRow;
   let displayedCount = 0;
 
   function syncRecordTable() {
     if (displayedResults === state.results) return;
     displayedResults = state.results;
     displayedCount = 0;
-    tableEl.replaceChildren();
-    tableEl.getRootNode().getElementById('codehead').hidden = true;
+    // 统计和导出只跟随本轮结果，表格保留本次打开面板以来的完整时间线。
+    processingRow = null;
+  }
+
+  function fillRecordRow(tr, r) {
+    const codeHead = tableEl.getRootNode().getElementById('codehead');
+    if (r.code && codeHead.hidden) {
+      codeHead.hidden = false;
+      for (const cell of tableEl.querySelectorAll('.event')) cell.colSpan = 6;
+    }
+    tr.replaceChildren();
+    for (const v of [r.idx, r.name, r.sentAt || '—', r.code || '—', r.status, r.reason]) {
+      tr.insertCell().textContent = v ?? '';
+    }
+    tr.className = r.status === '处理中' ? 'processing' : '';
+    if (r.status === '待核对' || r.status === '失败') tr.style.color = '#c1121f';
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  function showProcessing(entry) {
+    syncRecordTable();
+    processingRow = tableEl.insertRow();
+    const start = new Date().toTimeString().slice(0, 8);
+    processingRow.title = start + ' 开始处理';
+    fillRecordRow(processingRow, {idx:entry.idx, name:entry.name, code:entry.code,
+      status:'处理中', reason:start + ' 开始'});
   }
 
   function log(msg, red = false) {
     const line = document.createElement('div');
     if (red) line.style.cssText = 'color:#c1121f;font-weight:700';
-    line.textContent = new Date().toLocaleTimeString() + '  ' + msg;
+    const clock = document.createElement('time');
+    clock.textContent = new Date().toTimeString().slice(0, 8);
+    line.append(clock, msg);
     if (logEl) {
       if (!red && /✗|失败|请先|没有|已完成|结束|中止|请核对|同名/.test(msg) && !msg.includes('只有 '))
         logEl.getRootNode().getElementById('hint').textContent = msg.slice(0,100);
       syncRecordTable();
       const cell = tableEl.insertRow().insertCell();
       cell.colSpan = tableEl.getRootNode().getElementById('codehead').hidden ? 5 : 6;
-      cell.className = 'event';
+      cell.className = red ? 'event alert' : 'event';
       cell.appendChild(line);
       logEl.scrollTop = logEl.scrollHeight;
     }
@@ -2066,7 +2095,7 @@
     const s = state.results.filter((r) => r.status === '成功').length;
     const f = state.results.filter((r) => r.status === '失败').length;
     statsEl.textContent =
-      '联系人 ' + state.rows.length + ' 位 ｜ 已处理 ' + state.results.length +
+      '联系人 ' + state.rows.length + ' 位 ｜ 本轮已处理 ' + state.results.length +
       ' ｜ 成功 ' + s + ' ｜ 失败 ' + f + (limitGate?.blocked ? ' ｜ 消息限制，已暂停' : state.running ? ' ｜ 执行中' : '');
     const panelRoot = statsEl.getRootNode();
     if (!state.running) panelRoot.getElementById('pause').textContent = '暂停';
@@ -2078,19 +2107,11 @@
       }
     }
     syncRecordTable();
+    if (processingRow) processingRow.cells[4].textContent = limitGate?.blocked ? '已暂停' : '处理中';
     while (displayedCount < state.results.length) {
       const r = state.results[displayedCount++];
-      const tr = tableEl.insertRow();
-      const codeHead = panelRoot.getElementById('codehead');
-      if (r.code && codeHead.hidden) {
-        codeHead.hidden = false;
-        for (const cell of tableEl.querySelectorAll('.event')) cell.colSpan = 6;
-      }
-      for (const v of [r.idx, r.name, r.sentAt || '—', r.code || '—', r.status, r.reason]) {
-        tr.insertCell().textContent = v ?? '';
-      }
-      if (r.status === '待核对' || r.status === '失败') tr.style.color = '#c1121f';
-      logEl.scrollTop = logEl.scrollHeight;
+      fillRecordRow(processingRow || tableEl.insertRow(), r);
+      processingRow = null;
     }
     onRender();
   }
@@ -2130,13 +2151,17 @@
         .grip{height:10px;cursor:ns-resize;background:repeating-linear-gradient(90deg,#b7cbc4 0 5px,transparent 5px 10px);background-clip:content-box;padding:2px 0;margin:4px 0}
         .grip:hover{background:var(--ink,#087348)}details[open]>summary,.gap{margin-bottom:8px}summary{font-weight:600}
         .tbl{font-size:11px;overflow:auto;overflow-wrap:anywhere;height:240px;min-height:50px}
-        .tbl table{border-spacing:0;table-layout:fixed}
+        .tbl table{border-spacing:0;table-layout:fixed;font:12px/1.55 "Microsoft YaHei UI","Microsoft YaHei",sans-serif}
         .tbl th,.tbl td{padding:3px 4px;border-bottom:1px solid #eee;vertical-align:top}
         .tbl th{position:sticky;top:0;background:#f4f8f6}
-        .tbl th:first-child{width:34px}.tbl th:nth-child(3){width:62px}.tbl th:nth-child(5){width:48px}
-        .tbl td:nth-child(3){font-variant-numeric:tabular-nums}
+        .tbl th:first-child{width:34px}.tbl th:nth-child(3){width:68px}.tbl th:nth-child(5){width:52px}
+        .tbl td:nth-child(3){font-variant-numeric:tabular-nums;white-space:nowrap}
         .tbl table:has(#codehead[hidden]) td:nth-child(4){display:none}
-        .tbl .event{color:#47645c;font-size:12px}
+        .tbl .event{color:#39594f;font-size:12px;background:#f8fbfa}
+        .tbl .event div{display:flex;gap:10px}
+        .tbl time{flex:none;font-variant-numeric:tabular-nums;opacity:.85}
+        .tbl .alert{background:#fff0f0}
+        .tbl .processing{color:#075e43;background:#e8f8f0}
         table{width:100%;text-align:left}.stats,.meta,small{font-size:13px}.meta{color:#47645c}
         .note{flex:none;max-height:85%;overflow:auto;border-top:1px solid #dae6df;padding:12px 14px;background:#f7faf9}.note .p{flex:1;padding:9px}
         #meter{font-size:13px;font-variant-numeric:tabular-nums;margin-bottom:6px}
@@ -2297,6 +2322,10 @@
     logEl = $('log');
     statsEl = $('stats');
     tableEl = $('body');
+    const recordsPanel = $('records');
+    if (recordsPanel) recordsPanel.addEventListener('toggle', () => {
+      if (recordsPanel.open) logEl.scrollTop = logEl.scrollHeight;
+    });
     $('txt').value = state.text;
     const cb = $('autosend');
     if (cb) cb.checked = !!state.autoSend;
@@ -2805,6 +2834,8 @@
     $('archiveinfo').textContent = archive.error ? '旧版归档无法读取，请先核对历史记录。' :
       '旧版归档 · 所属游戏未知 · ' + archive.rows.length + ' 条（只读）';
     $('exportarchive').hidden = !archive.rows.length;
+    if (archive.error) log('⚠ 旧版归档无法读取，请先核对历史记录。', true);
+    else if (archive.rows.length) log('⚠ 旧版账本已归档，无法确认所属游戏。请核对旧记录，避免重发。');
     if ($('exportarchive')) $('exportarchive').addEventListener('click', () => exportGiftReport(true));
     if (previous) log('已载入账本，续跑前请重新扫描及预览配对');
     if ($('giftcodes')) $('giftcodes').value = state.giftCodesText || '';
@@ -2902,6 +2933,8 @@
       state.giftLedger = [];
       state.results = [];
       clearGiftState();
+      tableEl.replaceChildren();
+      $('codehead').hidden = true;
       render();
       log('已清除发送账本');
     });
