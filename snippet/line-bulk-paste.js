@@ -505,6 +505,22 @@
   const accountScope = () => (location.pathname.match(/^\/[^/]+/) || [location.pathname])[0];
   const account = accountScope();
   const GIFT_KEY = 'lbp_gift_state_v2:' + account;
+  // 原地只读归档，保留原始 JSON 以便回滚，不把未知账号的记录混入任何游戏。
+  function legacyArchive() {
+    try {
+      const raw = window.localStorage.getItem(storagePrefix + 'lbp_gift_state_v1');
+      if (!raw) return { rows: [], codes: new Set() };
+      const { ledger } = JSON.parse(raw);
+      if (!Array.isArray(ledger) || ledger.some(r => !r || !String(r.code ?? '').trim()))
+        throw new Error('无法识别旧版记录');
+      const rows = convertLedger(ledger, 0);
+      const codes = new Set(rows.filter(r => r.status !== '仅填入' &&
+        !/已填入[，, ]*未(?:送出|发送|發送)/.test(r.reason || '')).map(r => String(r.code).trim()));
+      return { rows, codes };
+    } catch {
+      return { rows: [], error: true };
+    }
+  }
   let lockedCodes = '';
   let lockedTemplate = '';
   let lockedFilter = '';
@@ -563,8 +579,8 @@
   }
 
   // 匯出最終對照表：禮包碼 / LINE名稱 / UID / 時間 / 狀態
-  function exportGiftReport() {
-    const ledger = state.giftLedger || [];
+  function exportGiftReport(archived = false) {
+    const ledger = archived ? legacyArchive().rows : state.giftLedger;
     if (!ledger.length) {
       log('⚠ 还没有发送记录可导出。');
       return 0;
@@ -581,7 +597,7 @@
     const ngN = ledger.filter((r) => r.status === '失败').length;
     rows.push([]);
     rows.push(['统计', '成功 ' + okN, '失败 ' + ngN, '共 ' + ledger.length, '', '']);
-    const fn = '礼包码对照表_' + stampText() + '.csv';
+    const fn = (archived ? '旧版归档_游戏未知_' : '礼包码对照表_') + stampText() + '.csv';
     const res = downloadCsv(fn, ['礼包码', 'LINE名称', 'UID', '发送时间', '状态', '失败原因'], rows);
     if (res.ok) {
       log('已导出对照表：' + ledger.length + ' 笔 → ' + fn + '（成功 ' + okN + ' / 失败 ' + ngN + '）');
@@ -1267,7 +1283,10 @@
         if (!gate.blocked) {
           try {
             result = await action();
-            if (!gate.blocked && !state.stop && delay) await waitBetween();
+            if (!gate.blocked && !state.stop && delay) {
+              if (state.results.length + 1 < batchTotal) await waitBetween();
+              else if (gate.attempted) await sleep(500); // 最后一位仍留时间接收延迟出现的限制提示
+            }
           } catch (err) {
             result = { ...entry, status:'失败', reason:err.message, ok:false, steps:[] };
           }
@@ -1511,19 +1530,18 @@
       if (again) btn = again.button;
     }
     btn.click();
-    await waitBetween();
     checkLimit();
-
-
-    // 等「目前開啟的列」變成目標；確認后才允許粘貼，避免貼錯人
+    // 用就绪检查代替固定等待。连续两次确认目标和输入框，换人时才使用发送间隔。
     const t0 = Date.now();
     let seen = '';
-    while (Date.now() - t0 < 4000) {
+    let ready = false;
+    while (Date.now() - t0 < 11000) {
       const cur = currentOpenName();
-      if (cur) {
-        seen = cur;
-        if (cur === entry.name) return;
-      }
+      if (cur) seen = cur;
+      if (accountScope() !== account) throw new Error('账号已变动');
+      const matched = cur === entry.name && !!findComposer();
+      if (ready && matched) return;
+      ready = matched;
       await actionSleep(150);
     }
     throw new Error('无法确认已开启「' + entry.name + '」' + (seen ? '（目前为「' + seen + '」）' : '（未侦测到开启中的聊天）'));
@@ -2092,7 +2110,12 @@
         .grip:hover{background:var(--ink,#087348)}details[open]>summary,.gap{margin-bottom:8px}summary{font-weight:600}
         .log,.tbl{font-size:12px;overflow:auto;overflow-wrap:anywhere}.log{height:110px;min-height:50px}.tbl{max-height:160px}
         table{width:100%;text-align:left}.stats,.meta,small{font-size:13px}.meta{color:#47645c}
-        .note{flex:none;border-top:1px solid #dae6df;padding:12px 14px;background:#f7faf9}.note .p{flex:1;padding:9px}
+        .note{flex:none;max-height:85%;overflow:auto;border-top:1px solid #dae6df;padding:12px 14px;background:#f7faf9}.note .p{flex:1;padding:9px}
+        #meter{font-size:13px;font-variant-numeric:tabular-nums;margin-bottom:6px}
+        #meter b{color:#087348;font-size:14px}
+        #meter.slow b,#meter.slow #visibility{color:#a24109}
+        #meter .row{gap:2px 12px}
+        #meter #visibility{font-weight:600}
         #numbers{font-weight:700;color:#243831}#imgprev{max-width:100%;max-height:120px}
         #hint{font-size:13px;overflow-wrap:anywhere;max-height:60px;overflow:auto}
         progress{width:100%;accent-color:#07864c}#options{color:#415851;background:#f5f8f7;padding:8px;border-radius:8px}
@@ -2138,7 +2161,9 @@
             <div class="row"><b>礼包码</b><small id="giftinfo"></small><button id="copycodes" class="copy">复制</button></div>
             <textarea id="giftcodes" placeholder="每行一个，按名单顺序配对"></textarea>
             <div class="row"><button id="giftpreview">预览配对</button><small id="paircount"></small></div>
-            <details><summary>配对与账本</summary><div id="pairs"></div><button id="giftclearbook" class="d">清空账本</button></details>
+            <details><summary>配对与账本</summary><div id="pairs"></div><button id="giftclearbook" class="d">清空当前游戏账本</button>
+              <div id="archive" hidden><small id="archiveinfo"></small> <button id="exportarchive">导出旧版归档 CSV</button></div>
+            </details>
           </section>
           <section id="tagpage" class="tag">
             <div class="row gap"><b>名单来源</b><select id="source"><option value="filter">使用筛选结果</option><option value="manual">手动粘贴</option></select></div>
@@ -2152,7 +2177,7 @@
             <button id="downloadcsv" class="text p">导出 CSV</button></div>
             <button id="expcontacts" hidden>导出联系人</button><button id="export" hidden>导出结果</button><button id="giftreport" hidden>导出账本</button>
           </div>
-          <details id="records"><summary>执行记录</summary><div id="stats" class="stats"></div><div class="tbl"><table><thead><tr><th>#</th><th>联系人</th><th>状态</th><th>原因</th></tr></thead><tbody id="body"></tbody></table></div><div id="log" class="log"></div></details>
+          <details id="records"><summary>执行记录</summary><div id="lastbatch"></div><div id="stats" class="stats"></div><div class="tbl"><table><thead><tr><th>#</th><th>联系人</th><th>状态</th><th>原因</th></tr></thead><tbody id="body"></tbody></table></div><div id="log" class="log"></div></details>
           <details id="options"><summary>设置与诊断</summary><div class="row"><label>扫描轮数<input id="passes" type="number" min="1" max="60" value="2"></label><button id="scan">仅扫当前</button><button id="dbg">检查输入框</button><button id="imgprobe">发图探测</button></div></details>
         </div>
         <div class="note text">
@@ -2161,6 +2186,11 @@
             <label id="retrybox" hidden><input type="checkbox" id="retrylimit">已确认这位未收到，重试这一位</label>
           </div>
           <div id="hint" role="status"></div>
+          <div id="livebatch"><div id="meter" hidden>
+            <div class="row"><b id="runlabel"></b><span id="completed"></span></div>
+            <div class="row"><span id="mean"></span><span id="eta"></span></div>
+            <div class="row"><span id="visibility"></span><span id="lasttime"></span></div>
+          </div></div>
           <div class="row gap"><span id="summary"></span><label id="mode"><input type="checkbox" id="autosend">自动发送</label></div>
           <progress id="progress" hidden></progress>
           <div class="row"><button id="trial">实发测试 3 人</button><button id="start" class="p">核对文字</button>
@@ -2340,6 +2370,8 @@
       $('hide').textContent = hide ? '+' : '—';
     });
     if ($('kill')) $('kill').addEventListener('click', () => {
+      clearInterval(meterTimer);
+      document.removeEventListener('visibilitychange', visibilityChange);
       try { window[KEY] = false; } catch (e) {}
       host.remove();
       console.log('[LINE 批量粘贴] 面板已关闭；再点一次书签小工具即可重新开启。');
@@ -2692,6 +2724,8 @@
           if (currentOpenName() !== recipient || accountScope() !== account) throw new Error('聊天室已变动');
           return sendImage(img);
         }, true, false);
+        record({idx:selected[0].idx, name:recipient, status:r.status || (r.ok && r.sent ? '成功' : r.ok ? '待核对' : '失败'),
+          reason:r.reason || (r.sent ? '图片已发送' : '请核对发送状态')});
         if (r.ok) {
           log('  ✅ 图片已送出（' + r.steps.join(' → ') + '）');
           log('  → 请去聊天室确认图片有出现');
@@ -2736,8 +2770,12 @@
       el.style.color = dup.length ? '#b71c1c' : '#6a1b9a';
     }
 
-    if (!previous && loadSaved('lbp_gift_state_v1'))
-      log('⚠ 侦测到旧版账本，无法确认所属账号，请先核对旧纪录避免重发');
+    const archive = legacyArchive();
+    $('archive').hidden = !archive.rows.length && !archive.error;
+    $('archiveinfo').textContent = archive.error ? '旧版归档无法读取，请先核对历史记录。' :
+      '旧版归档 · 所属游戏未知 · ' + archive.rows.length + ' 条（只读）';
+    $('exportarchive').hidden = !archive.rows.length;
+    if ($('exportarchive')) $('exportarchive').addEventListener('click', () => exportGiftReport(true));
     if (previous) log('已载入账本，续跑前请重新扫描及预览配对');
     if ($('giftcodes')) $('giftcodes').value = state.giftCodesText || '';
     if ($('giftcodes')) $('giftcodes').addEventListener('input', (e) => {
@@ -2806,9 +2844,13 @@
       const queue = pendingGifts(state.giftPairs, state.giftLedger, test);
       if (queue.some(p => state.giftLedger.some(r => r.code === p.code && r.name !== p.name &&
           ['成功','待核对'].includes(r.status)))) return log('部分码已配给其他人，请先导出并核对账本');
-      if (state.autoSend && loadSaved('lbp_gift_state_v1') &&
-          !window.confirm('旧版账本无法判断账号，未自动合并。请先核对，确认不会重发？')) return;
       if (!queue.length) return log('没有待处理的配对，请核对账本（已成功或待核对者不重发）');
+      if (state.autoSend) {
+        const history = legacyArchive();
+        const hits = queue.filter(p => history.codes?.has(String(p.code).trim())).length;
+        if (history.error && !window.confirm('无法读取旧版归档。请人工核对历史记录，确认不会重复发送后再继续。')) return;
+        if (hits && !window.confirm('本次有 ' + hits + ' 个配对的礼包码出现在旧版归档中，所属游戏未知。请在“配对与账本”导出核对。确认仍要继续？')) return;
+      }
       if (findDuplicateCodes(state.giftCodes).length && !window.confirm('有重复礼包码，仍要继续吗？')) return;
       if (state.giftLedger.some(r => r.status === '待核对'))
         log('⚠ 待核对的配对已跳过，请导出账本确认');
@@ -2845,7 +2887,101 @@
       state.autoSend = $('autosend').checked = false;
       refresh();
     }
+    // 只更新统计文字，避免每秒重建整张执行表或重新扫描 LINE。
+    let meter = null, meterTimer = null;
+    function duration(ms) {
+      const seconds = Math.max(0, Math.round(ms / 1000));
+      const minutes = Math.floor(seconds / 60);
+      return (minutes >= 60 ? Math.floor(minutes / 60) + ' 小时 ' : '') +
+        (minutes ? minutes % 60 + ' 分 ' : '') + seconds % 60 + ' 秒';
+    }
+    function visibilityChange() {
+      if (!meter || !state.running) return;
+      meter.hidden = document.hidden;
+      meter.tick = Date.now();
+      meter.lag = false;
+      log(document.hidden ? '🟠 检测到页面处于后台，执行速度可能下降。' : '页面已回到前台。');
+      paintMeter();
+    }
+    function paintMeter() {
+      const m = meter;
+      if (!m) return;
+      const now = m.end ?? Date.now();
+      const elapsed = Math.max(0, (m.pause ?? now) - m.start - m.pausedMs);
+      const count = m.rows.length;
+      if (count !== m.count) {
+        m.count = count;
+        m.last = now;
+        m.sampleMs = elapsed;
+        const totals = new Map();
+        for (const row of m.rows) totals.set(row.status,(totals.get(row.status)||0)+1);
+        const extra = ['仅填入','待核对','未发送'].filter(k=>totals.has(k)).map(k=>k+' '+totals.get(k));
+        $('completed').textContent = ['成功 '+(totals.get('成功')||0),'失败 '+(totals.get('失败')||0),...extra].join(' · ');
+      }
+      const avg = count ? m.sampleMs / count : 0;
+      const remaining = Math.max(0,m.total-count);
+      const paused = m.pause !== null;
+      const status = m.end !== null ? (remaining ? '已停止' : '已完成') :
+        state.stop ? '正在停止' : paused ? '已暂停' : m.action;
+      const slow = m.hidden || m.lag;
+      $('meter').classList.toggle('slow', slow || paused);
+      $('runlabel').textContent = (paused ? '⏸ ' : slow ? '🟠 ' : '🟢 ') + status + ' · 当前进度 ' + count + ' / ' + m.total;
+      $('mean').textContent = '平均耗时 ' + (avg ? (avg/1000).toFixed(1)+' 秒/人' : '待统计');
+      const eta = remaining * avg - (elapsed - m.sampleMs);
+      $('eta').textContent = '预计剩余 ' + (!remaining ? '0 秒' : m.end !== null || state.stop ? '—' :
+        paused ? '暂停估算' : !avg || eta <= 0 ? '估算中' : duration(Math.max(1000,eta)));
+      $('visibility').textContent = m.hidden ? (m.lag ? '页面状态：后台计时延迟，执行可能变慢' :
+        '检测到页面处于后台，执行速度可能下降。') : m.lag ? '页面状态：前台计时延迟' :
+        '页面状态：' + (paused || m.end !== null ? '前台' : '前台正常运行');
+      $('lasttime').textContent = m.last === null ? '最近一次处理：暂无' :
+        m.end !== null ? '最后处理 ' + new Date(m.last).toLocaleTimeString() :
+        '最近一次处理：' + duration(now-m.last) + '前';
+    }
+    function syncMeter() {
+      const now = Date.now();
+      if (state.running && (!meter || meter.rows !== state.results)) {
+        clearInterval(meterTimer);
+        meter = { rows:state.results,total:batchTotal,start:now,tick:now,hidden:document.hidden,
+          lag:false,pausedMs:0,pause:null,end:null,count:0,last:null,sampleMs:0,
+          action:task === 'tag' ? '正在加标签' : task === 'image' || state.autoSend ? '正在发送' : '正在填入' };
+        $('completed').textContent = '成功 0 · 失败 0';
+        $('livebatch').appendChild($('meter'));
+        $('meter').hidden = false;
+        if (document.hidden) visibilityChange();
+        meterTimer = setInterval(() => {
+          const tick = Date.now();
+          if (meter.hidden !== document.hidden) visibilityChange();
+          const delayed = tick-meter.tick >= 2500 && !state.paused;
+          if (delayed && !meter.lag) log((document.hidden ? '🟠 后台' : '前台') +
+            '计时延迟，上次刷新距今 ' + duration(tick-meter.tick) + '。');
+          meter.lag = delayed;
+          meter.tick = tick;
+          paintMeter();
+        },1000);
+      }
+      if (!meter) return;
+      if (!state.running && meter.rows !== state.results) {
+        clearInterval(meterTimer);
+        meter = null;
+        $('meter').hidden = true;
+        return;
+      }
+      if (meter.end !== null) return;
+      if (state.paused && meter.pause === null) meter.pause = now;
+      if (!state.paused && meter.pause !== null) {
+        meter.pausedMs += now - meter.pause;
+        meter.pause = null;
+      }
+      if (!state.running) {
+        clearInterval(meterTimer);
+        meter.end = now;
+        $('lastbatch').appendChild($('meter'));
+      }
+      paintMeter();
+    }
+    document.addEventListener('visibilitychange',visibilityChange);
     function refresh() {
+      syncMeter();
       const busy = state.running || state.scanning;
       const scope = rangeRows();
       const rows = applyFilter(scope);
@@ -2915,9 +3051,8 @@
       const remaining = task === 'text' && sending ? rows.filter(r => !tested.has(r.name)) : rows;
       const total = tag ? plan.pending.length : gift ? pending.length : remaining.length;
       summary.className = sending ? 'warn' : '';
-      summary.textContent = state.scanning ? '正在扫描联系人…' : state.running ?
-        (state.stop ? '正在停止，当前对象可能完成' : state.paused ? '已暂停' : '处理中') +
-          ' · ' + state.results.length + ' / ' + batchTotal + ' · 失败 ' + state.results.filter(r=>r.status==='失败').length :
+      summary.hidden = state.running && !state.stop;
+      summary.textContent = state.scanning ? '正在扫描联系人…' : state.running ? '正在停止，当前对象可能完成' :
         (tag ? '仅修改标签' : sending ? '实际发送，无法撤回' : '仅填入，不发送') + ' · ' + total + ' 人';
       toggle('trial',!busy && task === 'text' && sending && !tested.size);
       $('trial').textContent = '实发测试 ' + Math.min(3,n || 3) + ' 人';
