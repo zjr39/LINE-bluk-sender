@@ -202,7 +202,29 @@ const server = http.createServer((req, res) => {
   });
 });
 
-server.listen(PORT, '127.0.0.1', () => {
-  console.log(`LINE 批量粘貼收件匣已啟動： http://127.0.0.1:${PORT}`);
-  console.log(`結果寫入： ${RESULT_FILE}`);
+const MARKER = path.join(DIR, '.server-running');
+
+server.on('error', (err) => {
+  if (err && err.code === 'EADDRINUSE') {
+    console.log(`[!] 連接埠 ${PORT} 已被占用 —— 服務應該已經在執行了。`);
+    console.log('    這個視窗可以直接關掉；書籤仍然可用。');
+  } else {
+    console.log('[X] 服務啟動失敗：' + (err && err.message));
+  }
+  process.exit(1);
 });
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`LINE 批量助手本機服務已啟動： http://127.0.0.1:${PORT}`);
+  console.log(`結果寫入： ${RESULT_FILE}`);
+  try { fs.writeFileSync(MARKER, String(process.pid), 'utf8'); } catch (e) {}
+});
+
+// 正常結束時移除標記，讓下次啟動不會誤判「已在執行」
+function cleanup() {
+  try { fs.unlinkSync(MARKER); } catch (e) {}
+}
+process.on('SIGINT', () => { cleanup(); process.exit(0); });
+process.on('SIGTERM', () => { cleanup(); process.exit(0); });
+process.on('exit', cleanup);
+

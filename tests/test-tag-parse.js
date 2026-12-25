@@ -112,11 +112,12 @@ const filterCode = [
   extract('matchesName'),
   extract('matchesNames'),
   extract('passesFilter'),
+  extract('filterStats'),
   'function splitTerms(s) { return (s || "").split(/[|,，、]/).map((x) => x.trim()).filter(Boolean); }'
 ].join('\n');
 
 function makeFilter(state) {
-  return new Function('state', filterCode + '\nreturn { passesFilter, isRestricted, matchesNames, matchesAny, parseNameList };')(state);
+  return new Function('state', filterCode + '\nreturn { passesFilter, isRestricted, matchesNames, matchesAny, parseNameList, filterStats };')(state);
 }
 
 const base = { filterInclude: '', filterExclude: '', filterNames: '', friendOnly: true };
@@ -236,6 +237,48 @@ check('排除可比對名稱：命中就排除',
   exName.passesFilter({ name: '測試帳號', tags: 'VIP', type: '好友' }), false);
 check('排除可比對名稱：未命中就發',
   exName.passesFilter({ name: '正常帳號', tags: 'VIP', type: '好友' }), true);
+
+/* ---------------- 篩選統計（只回數字）---------------- */
+console.log('=== 5.7 篩選統計 filterStats ===');
+
+const st = makeFilter({
+  filterInclude: 'VIP', filterExclude: '', filterNames: '', friendOnly: false
+}).filterStats([
+  { name: 'A', tags: 'VIP', type: '好友' },           // 符合
+  { name: 'B', tags: 'VIP', type: '好友' },           // 符合
+  { name: 'C', tags: '其他', type: '好友' },          // 未命中 include
+  { name: 'D', tags: 'VIP', type: '只傳訊的用戶' }     // 受限
+]);
+check('filterStats：總數', st.total, 4);
+check('filterStats：符合數', st.pass, 2);
+check('filterStats：不符合數', st.drop, 2);
+check('filterStats：受限原因', st.byRestricted, 1);
+check('filterStats：未命中只發給', st.byInclude, 1);
+check('filterStats：通過＋排除＝總數', st.pass + st.drop, st.total);
+
+const st2 = makeFilter({
+  filterInclude: '', filterExclude: '測試', filterNames: '', friendOnly: true
+}).filterStats([
+  { name: '測試帳號', tags: 'VIP', type: '好友' },   // 命中排除
+  { name: '正常', tags: 'VIP', type: '好友' },       // 符合
+  { name: '無標籤', tags: '', type: '好友' }         // 好友但無標籤
+]);
+check('filterStats：命中排除', st2.byExclude, 1);
+check('filterStats：非好友或無標籤', st2.byFriendOrTag, 1);
+check('filterStats：符合 1 位', st2.pass, 1);
+
+const st3 = makeFilter({
+  filterInclude: '', filterExclude: '', filterNames: 'Alice', friendOnly: false
+}).filterStats([
+  { name: 'Alice', tags: '', type: '好友' },
+  { name: 'Bob', tags: '', type: '好友' }
+]);
+check('filterStats：不在名稱清單', st3.byNames, 1);
+check('filterStats：名稱清單命中 1 位', st3.pass, 1);
+
+check('filterStats：空清單不會出錯',
+  makeFilter({ filterInclude: '', filterExclude: '', filterNames: '', friendOnly: false })
+    .filterStats([]).total, 0);
 
 console.log('=== 6. 多標籤加註：解析標籤名稱 ===');
 function extractFn(name) {

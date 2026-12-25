@@ -3,6 +3,12 @@
 > 給「未來的我」或接手的人：這份文件記錄專案全貌、關鍵決策與踩過的坑。
 > 看完這份就能繼續開發，不必依賴對話紀錄。
 
+> **接手 AI 的閱讀順序**：本文件 → [README.md](README.md) → [docs/使用說明.md](docs/使用說明.md)。
+> 所有「實測過的事實」都寫在文件裡；請不要重新摸索已標明走不通的路（見第 3 節）。
+> repo 只包含 LINE 工具；開發資料夾裡其他工具的檔案不在本 repo。
+>
+> 最後一次更新：2026-10-13（見第 11 節）。
+
 ---
 
 ## 1. 這是什麼
@@ -23,25 +29,32 @@
 
 ```
 LINE\
-├── snippet\line-bulk-paste.js      ★ 面板本體（所有邏輯都在這，約 94 KB）
-├── tests\test-tag-parse.js         ★ 單元測試（45 項，node tests\test-tag-parse.js）
+├── snippet\line-bulk-paste.js      ★ 面板本體（所有邏輯都在這，約 112 KB）
+├── tests\test-tag-parse.js         ★ 單元測試（95 項，node tests\test-tag-parse.js）
 ├── server\server.js                  本機服務，把上面那個檔案提供給書籤
 ├── start-server.cmd                  雙擊啟動服務
+├── start-server-hidden.vbs           開機自動啟動服務用（UTF-16LE；見第 11 節）
+├── rollback.cmd                      一鍵回滾到 backups\最新版本.txt 指到的備份
 │
-├── build\                            產生交付包的工具
+├── build\                            產生交付包與稽核工具
 │   ├── build-portable.js             portable\ 與 安裝說明.html
 │   ├── make-publish.js               publish\ 交付資料夾
+│   ├── audit-state-fields.js         state 欄位是否都有宣告
 │   ├── audit-buttons.js              稽核：按鈕 ↔ 事件處理器
 │   ├── audit-dupes.js                稽核：重複的函式定義
 │   ├── audit-handlers.js             稽核：處理器與結構完整性
-│   ├── vip-names.txt                 122 位要加 VIP 的名單
-│   └── *.js                          各種一次性修正腳本（見第 6 節）
+│   ├── preflight.js                  殘留符號與未定義函式掃描
+│   ├── stage-github.js               產生 GitHub 部署副本（白名單＋去個資）— 本機工具，不在 repo
+│   ├── README.github.md              repo 的 README 來源
+│   ├── vip-names.txt                 122 位要加 VIP 的名單（個資，不進 repo）
+│   └── *.js                          各種一次性修正腳本（見第 6 節，不進 repo）
 │
-├── scripts\                          PowerShell 版工具（UIA/座標控制，早期路線）
+├── scripts\                          早期實驗腳本（與目前面板無關，不進 repo）
 ├── portable\                         給同事的資料夾（含使用說明）
 ├── publish\                          ★ 最終交付包（複製給同事的就是這個）
 ├── logs\                             beacon 日誌（UTF-8，需指定編碼讀取）
 ├── shots\                            截圖
+├── backups\                          版本備份（rollback.cmd 用）
 ├── extension\                        已停用的擴充（保留守衛腳本）
 └── report-line-paste.md/.csv         第一次批次發送的報告
 ```
@@ -265,7 +278,7 @@ HANDOFF.md
 
 # 2. 驗證
 node --check snippet\line-bulk-paste.js
-node tests\test-tag-parse.js          # 45 項應全過
+node tests\test-tag-parse.js          # 95 項應全過                              
 node build\audit-buttons.js           # 按鈕 ↔ 處理器
 node build\audit-dupes.js             # 重複函式
 node build\audit-handlers.js          # 結構完整性
@@ -292,6 +305,9 @@ beacon 種類：`scan` / `scrollloaded` / `item` / `done` / `tagdone` / `csvexpo
 - 批次加標籤（122 位全數成功，流程：點新增標籤→輸入→Enter→點儲存）
 - 批次發圖（實測送出成功，自動處理確認彈窗）
 - 匯出 CSV、交付包（`publish\`，117 KB）
+- 批次禮包碼（每人不同的碼＋共用模板；發送帳本可續跑；匯出「禮包碼／LINE名稱／UID」對照表）
+- 開機自動啟動服務（`start-server-hidden.vbs` + 「啟動」資料夾捷徑）
+- 2026-10-13：間隔改為「秒」、篩選預覽改統計、標籤預覽名單框留空時自動用篩選後名單（詳見第 11 節）
 
 **未做（使用者可能之後要）**：
 - **圖文同時發送**（目前「開始全部」只發文字、「批次發圖」只發圖，是兩顆獨立按鈕）
@@ -308,6 +324,10 @@ beacon 種類：`scan` / `scrollloaded` / `item` / `done` / `tagdone` / `csvexpo
   所以早期走過 `javascript:` URL、書籤小工具等各種注入路線
 - **不要主動重啟使用者的 Edge**（曾經為開除錯埠而重啟，導致他的分頁沒全部還原）
 - 面板注入的 Shadow DOM host id：`lbp-host`；舊版擴充留下的 `line-bulk-paste-host` 已移除
+- 本機服務已設為**登入自動啟動**：`start-server-hidden.vbs`（隱藏視窗）＋
+  `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\LINE 批量助手（自動啟動服務）.lnk`
+- 這台機器上各種腳本格式對編碼要求不同，改動前先看第 6 節與第 11 節：
+  `.cmd` 只能純 ASCII、`.ps1` 要 UTF-8 **with** BOM、`.vbs` 要 **UTF-16LE** with BOM
 
 ---
 
@@ -349,7 +369,7 @@ snippet/*.pre*.js           修改前的快照
 或手動：
 
 ```powershell
-cd C:\Users\29496\Documents\DeepSeekHarness\LINE
+cd "$env:USERPROFILE\Documents\DeepSeekHarness\LINE"
 node build\stage-github.js "$env:USERPROFILE\Desktop\LINE-bluk-sender-deploy"
 cd "$env:USERPROFILE\Desktop\LINE-bluk-sender-deploy"
 git add -A
@@ -380,3 +400,88 @@ GitHub 不接受密碼推送，需要 **Personal Access Token**（classic，勾 
 存放庫名稱拼字為 `bluk`（應為 `bulk`）。要改的話在 GitHub Settings → Rename，
 再更新部署副本的 remote 與 `push-to-github.ps1` 裡的 `$RepoUrl`。
 
+---
+
+## 11. 2026-10-13 變更（間隔、預覽）與 10-12 自動啟動
+
+### 11.1 間隔時間改成「秒」，而且直接生效
+
+| 項目 | 之前 | 現在 |
+|---|---|---|
+| 欄位 | `state.intervalMs`（毫秒，預設 1200） | `state.intervalSec`（**秒**，預設 **4**，可填小數如 `4.5`） |
+| 實際等待 | `值 × 0.3／0.5／0.6`（看是在哪個地方） | **值直接生效**（`waitBetween()` = `sleep(intervalSec * 1000)`） |
+| 記憶 | 不記憶 | 存 `localStorage` 鍵 `lbp_interval_sec` |
+
+- 新增 `const waitBetween = () => sleep(Math.max(0, Number(state.intervalSec) || 0) * 1000);`（放在 `sleep` 定義之後）。
+- 四處使用點全部改成 `await waitBetween();`，**已無 `intervalMs` 殘留**：
+  1. `openChat()` 點「聊天」後（原本 `× 0.6`）
+  2. 文字批次 `runBatch` 每位處理完後（原本 `× 0.3`）
+  3. 發圖批次 `runImageBatch` 每位後（原本 `× 0.5`）
+  4. 禮包碼批次 `runGiftBatch` 每位後（原本 `× 0.3`）
+- **它只影響發送節奏，不影響掃描**。掃描用「掃描輪數」＋ `scanUntilStable` 內固定的 `pauseMs = 3000`。
+- 等待的時機是「**上一位處理完（送出後）→ 換下一位之前**」，不是「等待發送」的間隔。
+- 實測（2026-10 的日誌）：每位平均約 **12 秒**（最快 7.1、最慢 38），大部分是 LINE 自己的載入時間；
+  把間隔從 1.2 秒改 4 秒，實際節奏大約從 12 秒變 16 秒/位。
+
+### 11.2 「預覽名單」（`fpreview`）只顯示統計
+
+新增 `filterStats(rows)`（放在 `applyFilter` 之前），回傳：
+
+```js
+{ total, pass, drop, byRestricted, byFriendOrTag, byNames, byInclude, byExclude }
+```
+
+分類順序與 `passesFilter` 一致。`fpreview` 的記錄區輸出改為（不再逐位列人名）：
+
+```
+── 篩選結果 ──
+  總共 N 位　→　符合 X 位（P%）、不符合 Y 位
+  不符合的原因：只傳訊的用戶 a、非好友或無標籤 b、不在名稱清單 c、未命中「只發給」 d、命中「排除」 e
+  目前條件：只發好友＋有標籤、只發給含「…」、名稱清單 n 位、排除含「…」
+  符合者的標籤分布：繁體(173)、VIP(17)…（最多列 8 種）
+```
+
+beacon `filterpreview` 現在帶 `{ total, keep, drop, include, exclude, names, friendOnly, why, tagDist }`；
+**已移除** `sample`／`dropped`／`allKept`（以前會把姓名寫進日誌）。
+
+### 11.3 「預覽符合」（`tagpreview`）名單框留空時自動用篩選後的名單
+
+- 舊行為：名單框空 → `names = []` → 顯示「名單 0 位」。
+  日誌裡 `tagpreview` 的 `listCount` 是 0，**不是讀不到標籤**。
+- 新行為：
+
+```js
+let names = parseTagList($('taglist').value);
+let nameSource = '名單框';
+if (!names.length) {
+  names = applyFilter(state.rows).map((r) => r.name);   // 名單框空白 → 用已符合篩選的完整名單
+  nameSource = '篩選後的全部對象';
+}
+```
+
+- 訊息改為：`名單來源：篩選後的全部對象（190 位）` → `畫面上找得到 … / 找不到 …` → `已有「繁體」標籤：N 位（會自動跳過）`。
+
+### 11.4 測試與稽核
+
+- `tests\test-tag-parse.js` 新增 12 項 `filterStats` 測試（總數 **95 項**）。
+- 提醒：測試檔的 `extract('name')` 已改成比對 `function name(`，否則 `matchesName` 會誤命中 `matchesNames`。
+- 曾有一個 bug：重構時把排除規則寫成 `if (exc.length && !matchesAny(entry, exc)) return false;`
+  （多一個 `!`），被測試抓到。正確是 `if (exc.length && matchesAny(entry, exc)) return false;`。
+  黑名單比對 `matchesAny(entry, exc) || matchesName(entry, exc)`（名稱、標籤、類型都比）。
+
+### 11.5 開機自動啟動（2026-10-12）
+
+- `start-server-hidden.vbs`：**UTF-16LE with BOM**（WSH 才會正確解析中文；UTF-8 無 BOM 會「語法未結束」）。
+- `WScript.Shell.Run` **不做 PATH 搜尋**，VBS 內要用 node.exe 的絕對路徑
+  （依序找 `%ProgramFiles%\nodejs\node.exe`、`%LOCALAPPDATA%\Programs\nodejs\node.exe` …）。
+- 啟動資料夾捷徑：`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\LINE 批量助手（自動啟動服務）.lnk`
+  → `wscript.exe "<路徑>\start-server-hidden.vbs"`。
+- `server\server.js`：`server.on('error')` 遇到 `EADDRINUSE` 會印友善訊息（服務已在執行）並結束，不再噴 stack；
+  啟動成功寫 `logs\.server-running`（內容為 PID），VBS 看到這個檔會先問要不要再開一個（預設否）。
+- 已實測：關掉服務 + 移除標記 → 用 explorer 執行捷徑 → 0.7 秒內服務被拉起、無可見視窗。
+
+### 11.6 這次推送前的 repo 狀態
+
+- 上一次成功的 push 是 `aae1bfe`（2026-10-11 12:20），內容是 10-11 的版本（`intervalMs` 仍在）。
+- 10-13 的改動（11.1～11.4）在這次才進 repo。
+- 推送前的安全掃描（`git grep -E "U[0-9a-f]{32}"`、客戶名稱）必須零命中。

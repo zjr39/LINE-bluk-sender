@@ -92,11 +92,17 @@
     giftTemplate: loadSaved('lbp_gift_tpl'),   // 預設空白，由使用者自行填寫
     giftPairs: [],          // 鎖定的配對快照 [{ idx, name, code }]
     giftLedger: [],         // 發送帳本 [{ idx, name, code, uid, status, reason, at }]
-    intervalMs: 1200,
+    intervalSec: (function () {
+      const v = parseFloat(loadSaved('lbp_interval_sec'));
+      return isNaN(v) || v < 0 ? 4 : v;
+    })(),                    // 每位之間的等待秒數（直接生效，不乘係數）
     pollTimer: null
   };
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // 每位之間的等待（單位：秒，支援小數如 4.5）
+  const waitBetween = () => sleep(Math.max(0, Number(state.intervalSec) || 0) * 1000);
   const normalize = (s) => (s || '').replace(/[\s\u200b\u200c\u200d\ufeff\u2060]/g, '');
   const textOf = (el) => (el ? (el.textContent || '').trim() : '');
   const isVisible = (el) => {
@@ -685,6 +691,31 @@
     // 黑名單：命中即排除（名稱、標籤、類型都算，方便直接排除某個人）
     if (exc.length && (matchesAny(entry, exc) || matchesName(entry, exc))) return false;
     return true;
+  }
+
+  // 統計篩選結果（只回數字，不列人名）
+  // 分類順序與 passesFilter 一致，所以「第一位失敗的原因」就是它被排除的原因
+  function filterStats(rows) {
+    const s = {
+      total: rows.length, pass: 0, drop: 0,
+      byRestricted: 0, byFriendOrTag: 0, byNames: 0, byInclude: 0, byExclude: 0
+    };
+    const inc = splitTerms(state.filterInclude);
+    const exc = splitTerms(state.filterExclude);
+    const nameList = parseNameList(state.filterNames);
+    for (const r of rows) {
+      if (isRestricted(r)) { s.drop++; s.byRestricted++; continue; }
+      if (state.friendOnly) {
+        if (String(r.type || '').indexOf('好友') < 0 || !String(r.tags || '').trim()) {
+          s.drop++; s.byFriendOrTag++; continue;
+        }
+      }
+      if (nameList.length && !matchesNames(r, nameList)) { s.drop++; s.byNames++; continue; }
+      if (inc.length && !matchesAny(r, inc)) { s.drop++; s.byInclude++; continue; }
+      if (exc.length && (matchesAny(r, exc) || matchesName(r, exc))) { s.drop++; s.byExclude++; continue; }
+      s.pass++;
+    }
+    return s;
   }
 
   function applyFilter(rows) {
@@ -1360,7 +1391,8 @@
       if (again) btn = again.button;
     }
     btn.click();
-    await sleep(state.intervalMs * 0.6);
+    await waitBetween();
+
 
     // 等「目前開啟的列」變成目標；確認後才允許粘貼，避免貼錯人
     const t0 = Date.now();
@@ -1641,7 +1673,8 @@
       }
       record(rec);
       if (rec.status === '失敗') log('   ✗ ' + rec.reason);
-      await sleep(state.intervalMs * 0.5);
+      await waitBetween();
+
     }
 
     state.running = false;
@@ -1734,7 +1767,8 @@
       const rec = await processOne(entry);
       record(rec);
       if (rec.status === '失敗') log('   ✗ ' + rec.reason);
-      await sleep(state.intervalMs * 0.3);
+      await waitBetween();
+
     }
     state.running = false;
     const ok = state.results.filter((r) => r.status === '成功').length;
@@ -1821,7 +1855,8 @@
       saveGiftState();                    // 每筆立刻持久化 → 可續跑
       record(rec);
       if (rec.status === '失敗') log('   ✗ ' + rec.reason);
-      await sleep(state.intervalMs * 0.3);
+      await waitBetween();
+
     }
 
     state.running = false;
@@ -1918,7 +1953,8 @@
           <div class="row">
             <label>從 <input type="number" id="from" min="1" value="1"></label>
             <label>到 <input type="number" id="to" min="1" value="0"></label>
-            <label>間隔(ms) <input type="number" id="interval" min="300" step="100" value="1200"></label>
+            <label>間隔(秒) <input type="number" id="interval" min="0" step="0.5" value="4" title="每一位處理完後，等幾秒再換下一位。可填小數，例如 4.5"></label>
+
             <label>掃描輪數 <input type="number" id="passes" min="1" max="60" step="1" value="2" title="反覆載入清單的總輪數；清單越長需要越多輪"></label>
             <label style="font-weight:700;color:#b71c1c"><input type="checkbox" id="autosend" checked> 粘貼後自動傳送</label>
             <button id="export">匯出結果 CSV</button>
@@ -2021,32 +2057,46 @@
     });
     if ($('fpreview')) $('fpreview').addEventListener('click', () => {
       if (!state.rows.length) state.rows = scanRows();
-      const keep = applyFilter(state.rows);
-      const drop = state.rows.length - keep.length;
+      const s = filterStats(state.rows);
+      const pct = s.total ? Math.round((s.pass / s.total) * 100) : 0;
       log('── 篩選結果 ──');
-      log('清單 ' + state.rows.length + ' 位 → 會發送 ' + keep.length + ' 位（排除 ' + drop + ' 位）');
-      if (state.filterInclude) log('  只發給含：' + splitTerms(state.filterInclude).join(' / '));
-      if (state.filterExclude) log('  排除含：' + splitTerms(state.filterExclude).join(' / '));
-      log('  會發送的對象（前 10）：' + keep.slice(0, 10).map((r) => r.name).join('、'));
-      const dropped = state.rows.filter((r) => !passesFilter(r));
-      if (drop) {
-        log('  被排除的（前 10）：' + dropped.slice(0, 10)
-              .map((r) => r.name + '[' + (r.tags || '無標籤') + ']').join('、'));
+      log('  總共 ' + s.total + ' 位　→　符合 ' + s.pass + ' 位（' + pct + '%）、不符合 ' + s.drop + ' 位');
+      const why = [];
+      if (s.byRestricted) why.push('只傳訊的用戶 ' + s.byRestricted);
+      if (s.byFriendOrTag) why.push('非好友或無標籤 ' + s.byFriendOrTag);
+      if (s.byNames) why.push('不在名稱清單 ' + s.byNames);
+      if (s.byInclude) why.push('未命中「只發給」 ' + s.byInclude);
+      if (s.byExclude) why.push('命中「排除」 ' + s.byExclude);
+      if (why.length) log('  不符合的原因：' + why.join('、'));
+      // 目前條件摘要
+      const cond = [];
+      if (state.friendOnly) cond.push('只發好友＋有標籤');
+      if (splitTerms(state.filterInclude).length) cond.push('只發給含「' + splitTerms(state.filterInclude).join('/') + '」');
+      if (parseNameList(state.filterNames).length) cond.push('名稱清單 ' + parseNameList(state.filterNames).length + ' 位');
+      if (splitTerms(state.filterExclude).length) cond.push('排除含「' + splitTerms(state.filterExclude).join('/') + '」');
+      log('  目前條件：' + (cond.length ? cond.join('、') : '（無，全部都會發）'));
+      // 符合者的標籤分布（只列前 8 種）
+      const dist = {};
+      for (const r of state.rows) {
+        if (!passesFilter(r)) continue;
+        const t = String(r.tags || '').trim();
+        const key = t || '（無標籤）';
+        dist[key] = (dist[key] || 0) + 1;
       }
-      // 讓你用眼睛核對：直接列出前 20 列的「名稱 + 讀到的標籤」
-      log('── 核對用：前 20 列讀到的標籤 ──');
-      for (const r of state.rows.slice(0, 20)) {
-        log('  ' + r.name + ' → 標籤「' + (r.tags || '（空）') + '」' +
-            (passesFilter(r) ? '  ✅會發' : '  ⛔跳過'));
+      const keys = Object.keys(dist).sort((a, b) => dist[b] - dist[a]);
+      if (keys.length) {
+        log('  符合者的標籤分布：' + keys.slice(0, 8).map((k) => k + '(' + dist[k] + ')').join('、'));
       }
+      log('  ⚠ 這只是預覽，尚未發送。');
       beacon('filterpreview', {
-        total: state.rows.length, keep: keep.length, drop: drop,
+        total: s.total, keep: s.pass, drop: s.drop,
         include: state.filterInclude, exclude: state.filterExclude,
-        sample: keep.slice(0, 20).map((r) => ({ name: r.name, tags: r.tags })),
-        dropped: dropped.slice(0, 20).map((r) => ({ name: r.name, tags: r.tags })),
-        allKept: keep.map((r) => ({ name: r.name, tags: r.tags }))
+        names: parseNameList(state.filterNames).length,
+        friendOnly: !!state.friendOnly,
+        why: { restricted: s.byRestricted, friendOrTag: s.byFriendOrTag,
+               names: s.byNames, include: s.byInclude, exclude: s.byExclude },
+        tagDist: dist
       });
-      render();
     });
 
     // 為某個框加上下方拖曳把手（自製，不受 max-height 限制）
@@ -2132,9 +2182,13 @@
       saveAutoSend(state.autoSend);
       log(state.autoSend ? '已開啟：粘貼後自動傳送' : '已關閉：只粘貼，不傳送');
     });
+    if ($('interval')) $('interval').value = String(state.intervalSec);
     if ($('interval')) $('interval').addEventListener('input', (e) => {
-      const v = parseInt(e.target.value, 10);
-      if (v >= 300) state.intervalMs = v;
+      const v = parseFloat(e.target.value);
+      if (!isNaN(v) && v >= 0) {
+        state.intervalSec = v;
+        saveSetting('lbp_interval_sec', String(v));
+      }
     });
     if ($('scan')) $('scan').addEventListener('click', () => {
       state.rows = scanRows();
@@ -2281,7 +2335,13 @@
     if ($('tagpreview')) $('tagpreview').addEventListener('click', () => {
       try {
         state.rows = scanRows();
-        const names = parseTagList($('taglist').value);
+        let names = parseTagList($('taglist').value);
+        let nameSource = '名單框';
+        if (!names.length) {
+          // 名單框留空 → 自動採用「已符合篩選」的完整名單
+          names = applyFilter(state.rows).map((r) => r.name);
+          nameSource = '篩選後的全部對象';
+        }
         const have = state.rows.map((r) => r.name);
         const hit = names.filter((n) => have.indexOf(n) >= 0);
         const miss = names.filter((n) => have.indexOf(n) < 0);
@@ -2289,7 +2349,8 @@
         const already = state.rows.filter((r) =>
           names.indexOf(r.name) >= 0 && tagRegex(tag).test(r.tags || ''));
         log('── 加標籤預覽 ──');
-        log('名單 ' + names.length + ' 位；畫面上找得到 ' + hit.length + ' 位，找不到 ' + miss.length + ' 位');
+        log('名單來源：' + nameSource + '（' + names.length + ' 位）');
+        log('  畫面上找得到 ' + hit.length + ' 位，找不到 ' + miss.length + ' 位');
         log('已有「' + tag + '」標籤：' + already.length + ' 位（會自動跳過）');
         if (miss.length) log('  找不到（前 10）：' + miss.slice(0, 10).join('、'));
         log('  ⚠ 若「找不到」很多，請先按「掃描全部（反覆載入）」把清單載完');
