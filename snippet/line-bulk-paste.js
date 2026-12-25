@@ -2035,7 +2035,11 @@
     const panelRoot = statsEl.getRootNode();
     if (!state.running) panelRoot.getElementById('pause').textContent = '暂停';
     for (const el of panelRoot.querySelectorAll('input,textarea,button,select')) {
-      if (!['pause','stop','hide'].includes(el.id)) el.disabled = state.running || state.scanning;
+      if (el.matches('textarea,input[type="text"]')) {
+        el.readOnly = state.running || state.scanning;
+      } else if (!el.matches('.copy') && !['pause','stop','hide'].includes(el.id)) {
+        el.disabled = state.running || state.scanning;
+      }
     }
     tableEl.innerHTML = '';
     for (const r of state.results) {
@@ -2081,6 +2085,8 @@
         .d,.warn{color:#ac3615}label{display:flex;align-items:center;gap:5px;white-space:nowrap}input[type=checkbox]{accent-color:#07864c}
         input[type=number]{width:70px;padding:4px}input[type=text]{width:100%}.fill{flex:1;min-width:108px}
         textarea{display:block;min-height:44px;overflow:auto;resize:vertical;width:100%;height:76px;margin-top:7px;flex-shrink:0}
+        textarea,input[type=text],.log,.tbl,#pairs{-webkit-user-select:text;user-select:text}
+        .copy{font-size:13px;padding:4px 9px}
         #txt{height:125px}#giftcodes{height:92px}
         .grip{height:10px;cursor:ns-resize;background:repeating-linear-gradient(90deg,#b7cbc4 0 5px,transparent 5px 10px);background-clip:content-box;padding:2px 0;margin:4px 0}
         .grip:hover{background:var(--ink,#087348)}details[open]>summary,.gap{margin-bottom:8px}summary{font-weight:600}
@@ -2105,6 +2111,7 @@
               <details class="gap"><summary id="rangelabel">指定名单与范围</summary>
                 <small>先按扫描顺序选取联系人，再套用筛选条件。</small>
                 <div class="row"><label>从第<input id="from" type="number" min="1" value="1">位</label><label>到第<input id="to" type="number" min="0" placeholder="最后">位</label><small>留空或填 0 表示最后一位</small></div>
+                <div class="row"><b>指定名单</b><button id="copynames" class="copy">复制</button></div>
                 <textarea id="fnames" placeholder="每行一个 LINE 名称，留空不限"></textarea>
               </details>
             </details>
@@ -2116,7 +2123,7 @@
             <button id="gifttab" class="gift">礼包码</button><button id="tagtab" class="tag">加标签</button>
           </nav>
           <section id="textpage" class="text">
-            <div class="row"><b>消息内容</b><button id="cleartext">清空</button></div>
+            <div class="row"><b>消息内容</b><div class="row"><button id="copytext" class="copy">复制</button><button id="cleartext">清空</button></div></div>
             <textarea id="txt" spellcheck="false" placeholder="输入要发送的文字"></textarea>
           </section>
           <section id="imagepage" class="image">
@@ -2126,16 +2133,16 @@
             <button id="imgtest">向当前聊天室实发 1 张</button>
           </section>
           <section id="giftpage" class="gift">
-            <div class="row"><b>消息模板</b><button id="insertcode">＋ 插入 {CODE}</button></div>
+            <div class="row"><b>消息模板</b><div class="row"><button id="copytpl" class="copy">复制</button><button id="insertcode">＋ 插入 {CODE}</button></div></div>
             <textarea id="gifttpl" placeholder="你好，你的礼包码是 {CODE}。留空只发码"></textarea>
-            <div class="row"><b>礼包码</b><small id="giftinfo"></small></div>
+            <div class="row"><b>礼包码</b><small id="giftinfo"></small><button id="copycodes" class="copy">复制</button></div>
             <textarea id="giftcodes" placeholder="每行一个，按名单顺序配对"></textarea>
             <div class="row"><button id="giftpreview">预览配对</button><small id="paircount"></small></div>
             <details><summary>配对与账本</summary><div id="pairs"></div><button id="giftclearbook" class="d">清空账本</button></details>
           </section>
           <section id="tagpage" class="tag">
             <div class="row gap"><b>名单来源</b><select id="source"><option value="filter">使用筛选结果</option><option value="manual">手动粘贴</option></select></div>
-            <div id="manual"><textarea id="taglist" placeholder="每行一个联系人名称，必填"></textarea></div>
+            <div id="manual"><div class="row"><b>联系人名单</b><button id="copytags" class="copy">复制</button></div><textarea id="taglist" placeholder="每行一个联系人名称，必填"></textarea></div>
             <label class="gap">标签名称<input id="tagname" type="text" placeholder="多个用逗号分隔"></label>
             <div class="row"><small id="tagstats"></small><button id="tagpreview">预览标签</button></div>
           </section>
@@ -2166,6 +2173,52 @@
     document.documentElement.appendChild(host);
 
     const $ = (id) => root.getElementById(id);
+    // 只隔离面板内的编辑操作，保留浏览器原生选择、粘贴和右键菜单。
+    const editable = 'textarea,input[type="text"]';
+    const selectedText = field => field.value.slice(field.selectionStart, field.selectionEnd);
+    for (const type of ['selectstart','contextmenu','keydown','keyup']) {
+      root.addEventListener(type, e => {
+        if (!e.target.matches(editable + ',.log,.log *,.tbl * ,#pairs')) return;
+        if (type.startsWith('key') && !((e.ctrlKey || e.metaKey) && /^(a|c|Insert)$/i.test(e.key))) return;
+        e.stopPropagation();
+      });
+    }
+    root.addEventListener('copy', e => {
+      e.stopPropagation();
+      if (!e.target.matches(editable) || !e.clipboardData) return;
+      const text = selectedText(e.target);
+      if (!text) return;
+      e.clipboardData.setData('text/plain', text);
+      e.preventDefault();
+    });
+
+    async function copyField(button, field) {
+      const text = selectedText(field) || field.value;
+      let label = '内容为空';
+      if (text) {
+        try {
+          await navigator.clipboard.writeText(text);
+          label = '已复制';
+        } catch {
+          const start = field.selectionStart, end = field.selectionEnd;
+          field.focus({preventScroll:true});
+          if (start === end) field.select();
+          let ok = false;
+          try { ok = document.execCommand('copy'); } catch {}
+          if (ok) field.setSelectionRange(start,end);
+          label = ok ? '已复制' : '请按 Ctrl+C';
+        }
+      }
+      button.textContent = label;
+      clearTimeout(button.resetLabel);
+      button.resetLabel = setTimeout(() => { button.textContent = '复制'; }, 1800);
+    }
+    for (const button of root.querySelectorAll('.copy')) button.title = '复制选中的文字，未选中时复制全部';
+    if ($('copytext')) $('copytext').addEventListener('click', e=>copyField(e.currentTarget,$('txt')));
+    if ($('copytpl')) $('copytpl').addEventListener('click', e=>copyField(e.currentTarget,$('gifttpl')));
+    if ($('copycodes')) $('copycodes').addEventListener('click', e=>copyField(e.currentTarget,$('giftcodes')));
+    if ($('copynames')) $('copynames').addEventListener('click', e=>copyField(e.currentTarget,$('fnames')));
+    if ($('copytags')) $('copytags').addEventListener('click', e=>copyField(e.currentTarget,$('taglist')));
     function rangeRows() {
       const from = parseInt($('from').value, 10) || 1;
       const to = parseInt($('to').value, 10);
@@ -2176,7 +2229,7 @@
         e.stopImmediatePropagation();
         return log('账号或页面已变动，请重新整理');
       }
-      if (state.scanning && e.target.closest('button') && e.target.id !== 'hide') {
+      if (state.scanning && e.target.closest('button') && e.target.id !== 'hide' && !e.target.matches('.copy')) {
         e.stopImmediatePropagation();
         log('请等待扫描完成');
       }
