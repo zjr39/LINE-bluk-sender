@@ -35,3 +35,7 @@ build/stage-*.js
 node_modules/
 .DS_Store
 Thumbs.db
+
+# Local release outputs
+/portable/
+/publish/

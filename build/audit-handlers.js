@@ -11,7 +11,7 @@ for (const id of btns) {
 
 console.log('HTML 按鈕 ' + btns.length + ' 個，未掛載處理器：' + (bad.length ? bad.join(', ') : '（無）'));
 console.log('attachGrip 呼叫：' + (c.match(/attachGrip\(/g) || []).length + ' 處');
-console.log('面板已就緒訊息：' + c.includes('面板已就緒'));
+console.log('面板已就緒訊息：' + c.includes('面板已就绪'));
 console.log('buildPanel(); 呼叫：' + c.includes('buildPanel();'));
 console.log('孤兒 setMsg：' + c.includes('setMsg: (t)'));
 console.log('__LBP__ 殘留：' + c.includes('__LBP__'));

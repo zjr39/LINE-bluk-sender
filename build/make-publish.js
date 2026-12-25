@@ -12,6 +12,7 @@ fs.mkdirSync(path.join(OUT, 'snippet'), { recursive: true });
 
 // 必要檔案
 const files = [
+  ['离线体验.html','离线体验.html'],
   ['安裝說明.html', '安裝說明.html'],
   ['使用說明.md', '使用說明.md'],
   ['start-server.cmd', 'start-server.cmd'],
@@ -43,11 +44,11 @@ const list = [
   '使用順序：',
   '  1. 雙擊 start-server.cmd（黑色視窗要一直開著）',
   '  2. 開啟 安裝說明.html，把綠色按鈕拖到 Edge 書籤列',
-  '  3. 到 LINE 聯絡人頁面，點書籤列上的「LINE 批量助手」',
+  '  3. 到 LINE 聯絡人頁面，點書籤列上的「LINE 助手 · 体验版」',
   '',
   '注意：',
-  '  - 需要 Node.js；start-server.cmd 會在缺少時自動安裝',
-  '  - 這個工具會真的發送訊息，第一次請先用「只跑第一位（測試）」',
+  '  - 需预装 Node.js 18+',
+  '  - 在线操作会真实发送，请先打开离线体验.html',
   ''
 ].join('\r\n');
 fs.writeFileSync(path.join(OUT, '交付清單.txt'), list, 'utf8');

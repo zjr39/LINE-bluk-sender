@@ -47,7 +47,7 @@ vm.runInNewContext(source.slice(0,cut).replace('const composerText', 'let compos
   await runGiftBatch(pending(true));
   assert.equal(sent.length,0);
   assert.equal(pending(false).length,18);
-  assert.equal(state.giftLedger[0].status,'僅填入');
+  assert.equal(state.giftLedger[0].status,'仅填入');
   state.autoSend = true;
   await runGiftBatch(pending(true));
   assert.equal(sent.length,3);
@@ -59,7 +59,7 @@ vm.runInNewContext(source.slice(0,cut).replace('const composerText', 'let compos
   assert.equal(new Set(sent).size,18);
   assert.equal(pending(false).length,0);
   assert.equal(pendingGifts([{...pairs[0],code:'other'}], state.giftLedger).length,1);
-  assert.equal(pendingGifts(pairs,[{...pairs[1],status:'待核對'}]).length,17);
+  assert.equal(pendingGifts(pairs,[{...pairs[1],status:'待核对'}]).length,17);
   assert.equal(JSON.parse([...data.values()].pop()).pairs.length,18);
   console.log('Offline scan, tagging, gift trial, draft, ledger and resume checks passed');
 })().catch(e=>{ console.error(e); process.exitCode=1; });
